@@ -27,6 +27,8 @@ ApplicationWindow {
     property string segmentationMethod: propmap.segmentation_method || ""
     property int workflowStep: 0
     property var projectImages: []
+    property bool adjExists: false
+
 
     // ================= PROPERTIES AND FUNCTIONS =================
     property string expandImagePath: ""
@@ -193,16 +195,31 @@ ApplicationWindow {
             setSource(panelOverlay.imageItem, outputs.overlay);
         if (outputs.voronoi)
             setSource(panelVoronoi.imageItem, outputs.voronoi);
+
+        adjExists = !!outputs.jspaceAdj
+        
         for (var i = 0; i < projectImages.length; i++) {
             if (projectImages[i].name === imageName) {
                 projectImages[i].hasOutput = true;
                 break;
             }
         }
+
         tessellateButton.enabled = true;
         if (workflowStep === 3)
             workflowStep = 4;
         Julia.log_message("@info", "Analysis ready for: " + imageName);
+    }
+
+    function runPipeline(mode) {
+        var base = currentImage.replace(/\.[^/.]+$/, "");
+        var outputPath = base + "_seg.png";
+        segmentButton.enabled = false;
+        simulateButton.enabled = false;
+        bothButton.enabled = false;
+        Julia.log_message("@info", "Pipeline (" + mode + "): " + outputPath);
+        Julia.start_pipeline_job(mode, currentImage, outputPath);
+        jobPoller.start();
     }
 
     // ================= MAIN LAYOUT =================
@@ -402,6 +419,12 @@ ApplicationWindow {
                                             anchors.fill: parent
                                             onClicked: {
                                                 currentImage = modelData.path;
+
+                                                adjExists = Julia.has_jspace_adjacency(currentImage);
+
+                                                console.log("Selected image:", currentImage);
+                                                console.log("Adjacency matrix exists:", adjExists);
+
                                                 loadCurrentImage();
                                                 updateWorkflowStep();
                                             }
@@ -565,6 +588,22 @@ ApplicationWindow {
 
                             jobPoller.start();
                         }
+                    }
+                    Common.Button {
+                        id: simulateButton
+                        text: "🧬 Simulate"
+                        buttonWidth: parent.width
+                        buttonHeight: 36
+                        enabled: currentImage !== "" && adjExists
+                        onClicked: root.runPipeline("simulate")
+                    }
+                    Common.Button {
+                        id: bothButton
+                        text: "▶▶ Segment and Simulate"
+                        buttonWidth: parent.width
+                        buttonHeight: 36
+                        enabled: currentImage !== "" && (segmentationMethod === "cellpose" || segmentationMethod === "cellpose_jl")
+                        onClicked: root.runPipeline("both")
                     }
                     Common.Button {
                         id: tessellateButton
@@ -740,6 +779,15 @@ ApplicationWindow {
 
             jobPoller.stop();
 
+            if (result === "ERROR_JSPACE") {
+                jobPoller.stop();
+                Julia.log_message("@error", "Segmentation OK, J-Space failed (see *_jspace_error.log).");
+                segmentButton.enabled = true; 
+                simulateButton.enabled = adjExists; 
+                bothButton.enabled = true;
+                return;
+            }
+
             if (result === "ERROR" || result === "ERROR_TIMEOUT") {
                 Julia.log_message("@error", "Segmentation failed or timed out.");
                 segmentButton.enabled = true;
@@ -791,6 +839,9 @@ ApplicationWindow {
 
             segmentButton.enabled = true;
             segmentButton.text = "▶ Segment";
+
+            simulateButton.enabled = true; 
+            bothButton.enabled = true;
 
             Julia.log_message("@info", "All output images loaded. Ready for tessellation.");
         }
@@ -1142,6 +1193,9 @@ ApplicationWindow {
                 setSource(panelOverlay.imageItem, outputs.overlay);
             if (outputs.voronoi)
                 setSource(panelVoronoi.imageItem, outputs.voronoi);
+            if(outputs.jspaceAdj)
+                simulateButton.enabled = true;
+    
 
             if (outputs.segmented) {
                 tessellateButton.enabled = true;

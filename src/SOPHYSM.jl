@@ -23,6 +23,9 @@ include("imaging/Threshold/ThresholdSegmentation.jl")
 include("imaging/Cellpose/CellposeSegmentation.jl")
 include("imaging/CellposeJL/CellposeJLSegmentation.jl")
 
+include("pipeline/PipelineStrcuts.jl")
+include("pipeline/Pipeline.jl")
+
 ### Exported functions
 export start_GUI, run_segmentation_pure, start_tessellation, start_async_job, check_job_status
 
@@ -122,38 +125,16 @@ function run_segmentation_pure(method_arg, model_arg, img_arg, output_arg)
         elseif m_str == "cellpose_jl"
             s_log_message("@info", "[THREAD-$(Threads.threadid())] Cellpose.jl (Native) Start...")
 
-            minT = Float32(get(propmap, "min_threshold", 50.0))
-            maxT = Float32(get(propmap, "max_threshold", 1000.0))
-            diameter = get(propmap, "cellpose_diameter", 0.0)
-            diameter_val = diameter <= 0 ? nothing : Float64(diameter)
+            do_sim = Bool(get(propmap, "run_jspace_after_segmentation", true))
+            res = run_pipeline(config_from_propmap(do_sim ? "both" : "segment", i_str, o_str))
 
-            flow_th = Float64(get(propmap, "cellpose_flow_threshold", 0.4))
-            cellprob = Float64(get(propmap, "cellpose_cellprob_threshold", 0.0))
-            invert = Bool(get(propmap, "cellpose_invert", false))
-            augment = Bool(get(propmap, "cellpose_augment", false))
-            min_size = Int(round(get(propmap, "cellpose_min_size", 15.0)))
-
-            # Model path: deve essere un file .onnx valido
-            pretrained_raw = strip(String(get(propmap, "cellpose_jl_onnx_path", "")))
-            if pretrained_raw != ""
-                pretrained_raw = normalize_file_path(pretrained_raw)
+            # Come nel worker: un errore di J-Space non invalida la segmentazione
+            if res.jspace_ok === false
+                s_log_message("@error", "[J-SPACE] Simulazione fallita: " *
+                            first(split(String(res.jspace_error), '\n')))
+            elseif res.jspace_ok === true
+                s_log_message("@info", "[J-SPACE] Completata: $(res.jspace_dir)")
             end
-
-            model_path = pretrained_raw == "" ? nothing : pretrained_raw
-
-            println("Path ONNX normalizzato inviato: ", model_path)
-
-            CellposeJLSegmentation.start_segmentation_SOPHYSM_cellpose_jl(
-                i_str, o_str;
-                min_threshold=minT, max_threshold=maxT,
-                diameter=diameter_val,
-                pretrained_model=model_path,
-                flow_threshold=flow_th,
-                cellprob_threshold=cellprob,
-                invert=invert,
-                augment=augment,
-                min_size=min_size
-            )
         else
             error("Unknown segmentation method: $m_str")
         end
@@ -290,6 +271,93 @@ function start_async_job(method, model, img, output)
         end
     end
 
+    return 0
+end
+
+# I campi di JSpaceConfig / JSpaceParams si leggono da propmap["js_<NomeCampo>"].
+# Assente o vuoto = nothing = vale il TOML.
+function _fill_from_propmap!(obj, prefix::String)
+    T = typeof(obj)
+    for f in fieldnames(T)
+        v = get(propmap, prefix * String(f), nothing)
+        (v === nothing || (v isa AbstractString && isempty(v))) && continue
+        setfield!(obj, f, convert(fieldtype(T, f), v))
+    end
+    return obj
+end
+
+# mode: "segment" | "simulate" | "both"
+function config_from_propmap(mode::String, img::String, output::String)
+    base = splitext(output)[1]
+    endswith(base, "_seg") && (base = base[1:end-4])
+    jroot = pkgdir(J_Space)
+
+    cfg = PipelineConfig(
+        run_sophysm      = mode in ("segment", "both"),
+        run_jspace       = mode in ("simulate", "both"),
+        param_toml_path  = String(get(propmap, "jspace_param_toml",
+                                      joinpath(jroot, "Parameters.toml"))),
+        config_toml_path = String(get(propmap, "jspace_config_toml",
+                                      joinpath(jroot, "Config.toml"))))
+
+    sp = cfg.sophysm
+    sp.img_path            = img
+    sp.output_path         = output
+    sp.adj_matrix_out_path = base * "_jspace_adj.txt"
+    onnx = strip(String(get(propmap, "cellpose_jl_onnx_path", "")))
+    sp.model_path          = isempty(onnx) ? "" : normalize_file_path(onnx)
+    sp.diameter            = Float64(get(propmap, "cellpose_diameter", 0.0))
+    sp.min_threshold       = Float32(get(propmap, "min_threshold", 50.0))
+    sp.max_threshold       = Float32(get(propmap, "max_threshold", 1000.0))
+
+    _fill_from_propmap!(cfg.jspace_config, "js_")
+    _fill_from_propmap!(cfg.jspace_params, "js_")
+
+    jc = cfg.jspace_config
+    jc.path_to_save_files === nothing && (jc.path_to_save_files = base * "_jspace_output")
+    jc.path_to_save_plot  === nothing && (jc.path_to_save_plot  = base * "_jspace_plot")
+    # come nel worker: niente ART (eseguibile esterno) di default
+    jc.Single_cell_noise === nothing && (jc.Single_cell_noise = 0)
+    jc.Alignment         === nothing && (jc.Alignment = 0)
+    mode == "simulate" && (jc.Path_to_Graph = sp.adj_matrix_out_path)
+    return cfg
+end
+
+# --- job: stessa struttura di start_async_job (ramo "spawn") -----------------
+function start_pipeline_job(mode, img, output)
+    if IS_BUSY[] || Threads.atomic_xchg!(IS_BUSY, true)
+        s_log_message("@warn", "[UI] Job Refused, system is already busy.")
+        return -1
+    end
+    mode_s, img_s, out_s = String(mode), normalize_file_path(img), normalize_file_path(output)
+
+    JOB_METHOD[] = "pipeline_" * mode_s
+    JOB_KIND[]   = "spawn"
+    JOB_TASK[]   = nothing
+    JOB_START_NS[] = time_ns()
+    lock(JOB_LOCK) do
+        JOB_RESULT[] = ""
+    end
+    _log_state_change("started")
+
+    JOB_TASK[] = Threads.@spawn begin
+        try
+            res = run_pipeline(config_from_propmap(mode_s, img_s, out_s))
+            lock(JOB_LOCK) do
+                JOB_RESULT[] = res.jspace_ok === false ? "ERROR_JSPACE" : out_s
+            end
+        catch err
+            s_log_message("@error", "[PIPELINE ERROR] $err")
+            lock(JOB_LOCK) do
+                JOB_RESULT[] = "ERROR"
+            end
+        finally
+            IS_BUSY[] = false
+            JOB_START_NS[] = 0
+            JOB_METHOD[] = ""
+            JOB_KIND[] = ""
+        end
+    end
     return 0
 end
 
@@ -606,7 +674,8 @@ function check_existing_outputs(img_path::AbstractString)
         "graphVertex" => "_graph_vertex.png",
         "graphEdges" => "_graph_edges.png",
         "overlay" => "_graph_edges_orig.png",
-        "voronoi" => "_voronoi_orig.png"
+        "voronoi" => "_voronoi_orig.png",
+        "jspaceAdj" => "_jspace_adj.txt" # NEW
     )
 
     for (key, suffix) in suffixes
@@ -620,6 +689,17 @@ function check_existing_outputs(img_path::AbstractString)
     return outputs
 end
 
+function has_jspace_adjacency(img_path::AbstractString)
+    base = splitext(normalize_file_path(img_path))[1]
+    return isfile(base * "_jspace_adj.txt")
+
+    @show img_path
+    @show base
+    @show base * "_jspace_adj.txt"
+    @show isfile(base * "_jspace_adj.txt")
+end
+
+
 """
     start_GUI()
     Starts the SOPHYSM graphical user interface.
@@ -629,6 +709,11 @@ function start_GUI()
 
     n_threads = Threads.nthreads()
     s_log_message("@info", "Start GUI (Available threads: $n_threads)")
+
+    @info "Julia version: $VERSION"
+    @info "CPU threads: $(Sys.CPU_THREADS)"
+    @info "Default pool: $(Threads.nthreads(:default))"
+    @info "Interactive pool: $(Threads.nthreads(:interactive))"
 
     Workspace.set_environment()
 
@@ -649,6 +734,9 @@ function start_GUI()
         qmlfunction("resolve_image_for_qml", resolve_image_for_qml)
         qmlfunction("get_image_for_expanded_view", get_image_for_expanded_view)
         qmlfunction("check_existing_outputs", check_existing_outputs)
+        qmlfunction("has_jspace_adjacency", has_jspace_adjacency)
+
+        qmlfunction("start_pipeline_job", start_pipeline_job)
         _QML_FUNCS_REGISTERED[] = true
     end
 
@@ -682,6 +770,9 @@ function start_GUI()
 
     # Cellpose.jl native
     propmap["cellpose_jl_onnx_path"] = ""
+
+    # J_Space
+    propmap["run_jspace_after_segmentation"] = false
 
 
     on(workspace_dir) do x

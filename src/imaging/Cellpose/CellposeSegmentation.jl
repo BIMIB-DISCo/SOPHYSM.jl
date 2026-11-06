@@ -216,6 +216,62 @@ function start_cellpose_job(
     return 0
 end
 
+# NEW
+export run_cellpose_worker_blocking
+
+"""
+    run_cellpose_worker_blocking(input_path, output_path, params; timeout_s=nothing, workdir=mktempdir())
+
+Lancia il worker e aspetta che termini. `params` e' il dizionario scritto in
+params.json. Ritorna il contenuto di done.json (con "ok" => false e "error" se
+il worker e' fallito, e' scaduto il timeout o e' morto senza scrivere done.json).
+Non usa lo stato globale della GUI (`_RUNNING`, `_DONE_JSON`).
+"""
+function run_cellpose_worker_blocking(
+    input_path::String,
+    output_path::String,
+    params::AbstractDict;
+    timeout_s::Union{Real,Nothing}=nothing,
+    workdir::String=mktempdir()
+)
+    mkpath(workdir)
+    status_json = joinpath(workdir, "status.json")
+    done_json   = joinpath(workdir, "done.json")
+    params_json = joinpath(workdir, "params.json")
+
+    rm(done_json; force=true)          # niente done.json "vecchi"
+    open(params_json, "w") do io
+        JSON.print(io, params)
+    end
+
+    worker  = joinpath(@__DIR__, "cellpose_worker.jl")
+    projdir = dirname(Base.active_project())
+    cmd = `$(Base.julia_cmd()) -t 1 --project=$(projdir) $worker $input_path $output_path $status_json $done_json $params_json`
+
+    proc = run(cmd; wait=false)
+    t0 = time()
+    while process_running(proc)
+        if timeout_s !== nothing && time() - t0 > timeout_s
+            kill(proc)
+            try
+                wait(proc)
+            catch
+            end
+            return Dict{String,Any}("ok" => false,
+                                    "error" => "timeout dopo $(timeout_s) s")
+        end
+        sleep(0.5)
+    end
+
+    if isfile(done_json)
+        return JSON.parsefile(done_json)
+    end
+    return Dict{String,Any}(
+        "ok" => false,
+        "error" => "il worker e' terminato senza scrivere done.json " *
+                   "(exit code $(proc.exitcode))")
+end
+
 """
     poll_cellpose_job()
 """

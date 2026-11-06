@@ -442,7 +442,7 @@ function build_graph_from_tessellation_cellpose(
   df_edges = build_dataframe_edges_from_grid_cellpose(edges_sane, df_total)
 
   dx, dy = 6.0, 6.0
-  # --- PLOT P1 (Tessellation total) ---
+  # PLOT P1 (Tessellation total)
   p1 = Plots.scatter(position_array, markersize=3, label="All nuclei centroids")
   if length(position_array) > 0
     Plots.annotate!(p1, [
@@ -457,21 +457,21 @@ function build_graph_from_tessellation_cellpose(
     xs = [p[1] for p in poly]
     ys = [p[2] for p in poly]
 
-    # Chiudiamo il poligono copiando il primo punto alla fine
+    # Close the polygon by appending the first point at the end
     if xs[1] != xs[end] || ys[1] != ys[end]
       push!(xs, xs[1])
       push!(ys, ys[1])
     end
 
-    # Usiamo Shape per avere i poligoni chiusi e leggermente colorati, come VoronoiCells
+    # Use Shape to get closed, slightly filled polygons, like VoronoiCells
     Plots.plot!(p1, Plots.Shape(xs, ys), fillcolor=RGBA(0.2, 0.5, 0.8, 0.1), linecolor=:black, linewidth=0.5, label="")
   end
-  # FORZIAMO LE DIMENSIONI DELL'IMMAGINE NEL PLOT
+
   Plots.plot!(p1, xlims=(1, w), ylims=(-h, -1))
   Plots.savefig(p1, filepath_total_tess)
 
 
-  # --- PLOT P2 (Tessellation cells) ---
+  # PLOT P2 (Tessellation cells)
   p2 = Plots.plot(legend=:topleft, label="Voronoi (all nuclei)")
   for i in each_generator(vorn_total)
     poly = get_polygon_coordinates(vorn_total, i, bbox_total)
@@ -627,7 +627,7 @@ function render_edges_overlay_on_original(
     tmp_vertex,
     out_edges_png
   )
-  # pulizia
+
   try
     rm(tmp_vertex; force=true)
   catch
@@ -681,7 +681,7 @@ function render_voronoi_overlay_image(
       end
 
       Luxor.newpath()
-      # poly[1] è una tupla (x, y), la convertiamo in Point2 per compatibilità con la tua funzione
+      # poly[1] is a tuple (x, y), converted in Point2 for compatibility 
       p1 = GeometryBasics.Point2(poly[1][1], poly[1][2])
       Luxor.move(_to_luxor_from_voronoi(p1, W, H))
 

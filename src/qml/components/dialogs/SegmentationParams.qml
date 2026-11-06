@@ -30,6 +30,9 @@ Item {
     property int cellposeMaxCachedModels: 5
     property string cellposePretrainedModel: ""
 
+    // property bool runJSpace: true
+    property bool runJSpace: false
+
     property bool hasChanges: false
 
     // Create the dictionary on startup
@@ -235,6 +238,12 @@ Item {
                                 onCheckedChanged: root.cellposeInvert = checked
                             }
 
+                                Common.CheckBox {
+                                text: "J_Space"
+                                checked: root.runJSpace
+                                onCheckedChanged: root.runJSpace = checked
+                            }
+
                             Common.CheckBox {
                                 text: "Augment"
                                 checked: root.cellposeAugment
@@ -397,6 +406,10 @@ Item {
 
                         // JNet model path
                         propmap["model_bson_path"] = root.modelBsonPath;
+
+                        //J_Space
+
+                        propmap["run_jspace_after_segmentation"] = root.runJSpace;
 
                         root.settingsApplied();
                         settingsPopup.close();
