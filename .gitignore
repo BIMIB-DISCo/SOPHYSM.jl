@@ -3,3 +3,6 @@ Manifest.toml
 src/settings.json
 .DS_Store
 model.bson
+
+
+docs/build

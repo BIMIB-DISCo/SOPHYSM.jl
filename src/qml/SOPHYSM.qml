@@ -29,6 +29,13 @@ ApplicationWindow {
     property var projectImages: []
     property bool adjExists: false
 
+    property string pendingPipelineMode: ""
+    property bool simulationResultsAvailable: false
+    property string lastSimulationOutputDir: ""
+    property string lastSimulationNodeMetadataPath: ""
+    property string lastSimulationInputImagePath: ""
+    property string jspaceSettingsJson: "{}"
+
 
     // ================= PROPERTIES AND FUNCTIONS =================
     property string expandImagePath: ""
@@ -211,14 +218,39 @@ ApplicationWindow {
         Julia.log_message("@info", "Analysis ready for: " + imageName);
     }
 
+    function refreshSimulationResultsButton() {
+        try {
+            var info = JSON.parse(Julia.get_last_simulation_result_info_json());
+            simulationResultsAvailable = Boolean(info.available);
+            lastSimulationOutputDir = String(info.output_dir || "");
+            lastSimulationNodeMetadataPath = String(info.node_metadata_path || "");
+            lastSimulationInputImagePath = String(info.input_image_path || "");
+        } catch (e) {
+            simulationResultsAvailable = false;
+            Julia.log_message("@warning", "Unable to restore the last simulation result: " + e);
+        }
+    }
+
+    function openLastSimulationResults() {
+        if (!simulationResultsAvailable)
+            return;
+        simulationResultsDialog.openFor(
+            lastSimulationOutputDir,
+            lastSimulationNodeMetadataPath,
+            lastSimulationInputImagePath
+        );
+    }
+
     function runPipeline(mode) {
         var base = currentImage.replace(/\.[^/.]+$/, "");
         var outputPath = base + "_seg.png";
+
+        pendingPipelineMode = mode;
         segmentButton.enabled = false;
         simulateButton.enabled = false;
         bothButton.enabled = false;
         Julia.log_message("@info", "Pipeline (" + mode + "): " + outputPath);
-        Julia.start_pipeline_job(mode, currentImage, outputPath);
+        Julia.start_pipeline_job(mode, currentImage, outputPath, root.jspaceSettingsJson);
         jobPoller.start();
     }
 
@@ -589,22 +621,38 @@ ApplicationWindow {
                             jobPoller.start();
                         }
                     }
-                    Common.Button {
-                        id: simulateButton
-                        text: "🧬 Simulate"
-                        buttonWidth: parent.width
-                        buttonHeight: 36
-                        enabled: currentImage !== "" && adjExists
-                        onClicked: root.runPipeline("simulate")
+                    
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Common.Button {
+                            id: simulateButton
+                            text: "🧬 Simulate"
+                            Layout.fillWidth: true
+                            buttonHeight: 36
+                            enabled: currentImage !== "" && adjExists
+                            onClicked: root.runPipeline("simulate")
+                        }
+
+                        Common.Button {
+                            text: "⚙ J-Space"
+                            Layout.fillWidth: false
+                            buttonHeight: 36
+                            enabled: currentImage !== "" && adjExists
+                            onClicked: jspaceParametersDialog.openForm()
+                        }
                     }
                     Common.Button {
                         id: bothButton
                         text: "▶▶ Segment and Simulate"
                         buttonWidth: parent.width
                         buttonHeight: 36
-                        enabled: currentImage !== "" && (segmentationMethod === "cellpose" || segmentationMethod === "cellpose_jl")
+                        enabled: currentImage !== "" && (segmentationMethod === "cellpose_jl") // segmentationMethod === "cellpose" || 
                         onClicked: root.runPipeline("both")
                     }
+
                     Common.Button {
                         id: tessellateButton
                         text: "♦ Tessellate"
@@ -618,6 +666,54 @@ ApplicationWindow {
                             Julia.start_tessellation(currentImage, basePath);
                             setSource(panelOverlay.imageItem, basePath + "_total_tessellation.png");
                             setSource(panelVoronoi.imageItem, basePath + "_cell_tessellation.png");
+                        }
+                    }
+
+                    // SIMULATION OUTPUT
+                    Rectangle {
+                        id: simulationOutputPanel
+
+                        Layout.fillWidth: true
+                        implicitHeight: outputColumn.implicitHeight + 16
+
+                        visible: root.simulationResultsAvailable
+
+                        color: isDarkTheme ? "#233b32" : "#edf7f0"
+                        border.color: isDarkTheme ? "#477d60" : "#a8cfb3"
+                        border.width: 1
+                        radius: 6
+
+                        ColumnLayout {
+                            id: outputColumn
+
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            spacing: 6
+
+                            Label {
+                                text: " SIMULATION OUTPUT"
+                                font.pixelSize: 9
+                                font.bold: true
+                                color: isDarkTheme ? "#78d6a0" : "#34784c"
+                            }
+
+                            Common.Button {
+                                id: reopenSimulationResultsButton
+
+                                text: "View Simulation Results"
+                                font.bold: true
+                                buttonWidth: parent.width
+                                buttonHeight: 36
+
+                                isDarkTheme: root.isDarkTheme
+                                isHighlighted: true
+
+                                enabled: root.simulationResultsAvailable
+
+                                ToolTip.text: "Explore the latest successful J-Space simulation results"
+
+                                onClicked: root.openLastSimulationResults()
+                            }
                         }
                     }
                 }
@@ -844,6 +940,24 @@ ApplicationWindow {
             bothButton.enabled = true;
 
             Julia.log_message("@info", "All output images loaded. Ready for tessellation.");
+
+            var resultJson = Julia.get_last_pipeline_result_json();
+            if (resultJson && resultJson.length > 0) {
+                var runInfo = JSON.parse(resultJson);
+                if (runInfo.available && runInfo.jspace_ok === true && runInfo.jspace_dir) {
+                    simulationResultsDialog.openFor(
+                        runInfo.jspace_dir,
+                        runInfo.node_metadata_path,
+                        currentImage
+                    );
+                }
+            }
+
+            root.refreshSimulationResultsButton();
+            if (root.simulationResultsAvailable &&
+                    (root.pendingPipelineMode === "simulate" || root.pendingPipelineMode === "both")) {
+                root.openLastSimulationResults();
+            }
         }
     }
 
@@ -1147,6 +1261,21 @@ ApplicationWindow {
             propmap.segmentation_method = segmentationMethod;
             updateWorkflowStep();
         }
+    }
+
+    //property string jspaceSettingsJson: ""
+
+    Dialogs.JSpaceParameters {
+        id: jspaceParametersDialog
+        isDarkTheme: root.isDarkTheme
+        onSettingsApplied: function(settingsJson) {
+            root.jspaceSettingsJson = settingsJson;
+        }
+    }
+
+    Dialogs.SimulationResults {
+        id: simulationResultsDialog
+        isDarkTheme: root.isDarkTheme
     }
 
     // ================= FUNCTIONS =================

@@ -102,6 +102,15 @@ function start_segmentation_SOPHYSM_cellpose_jl(
         CSV.write(base_path * "_dataframe_noisy_labels.csv", df_noisy)
 
         h, w = size(masks_int)
+
+        # Node metadata (centroid)
+        CellposeGraph.save_node_metadata(
+            df_total,
+            graph_base * "_node_metadata.csv";
+            image_height = h,
+            image_width = w,
+        )
+
         df_edges, edges = CellposeGraph.build_graph_from_tessellation_cellpose(
             df_cells, df_noisy, df_total, h, w,
             base_path * "_total_tessellation.png", base_path * "_cell_tessellation.png"

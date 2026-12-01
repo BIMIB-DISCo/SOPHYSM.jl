@@ -75,5 +75,8 @@ SHA = "0.7.0"
 SimpleWeightedGraphs = "1.5"
 TOML = "1.0.3"
 
+[workspace]
+projects = ["docs"]
+
 [apps.sophysm]
 julia_flags = ["--threads=auto"]

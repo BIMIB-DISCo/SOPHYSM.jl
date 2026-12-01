@@ -23,8 +23,9 @@ include("imaging/Threshold/ThresholdSegmentation.jl")
 include("imaging/Cellpose/CellposeSegmentation.jl")
 include("imaging/CellposeJL/CellposeJLSegmentation.jl")
 
-include("pipeline/PipelineStrcuts.jl")
+include("pipeline/PipelineStructs.jl")
 include("pipeline/Pipeline.jl")
+include("visualization/SimulationViewer.jl")
 
 ### Exported functions
 export start_GUI, run_segmentation_pure, start_tessellation, start_async_job, check_job_status
@@ -33,6 +34,11 @@ export start_GUI, run_segmentation_pure, start_tessellation, start_async_job, ch
 function (@main)(args)
     start_GUI()
 end
+
+const LAST_PIPELINE_RESULT = Ref{Union{Nothing,PipelineResult}}(nothing)
+const LAST_PIPELINE_OUTPUT_PATH = Ref{String}("")
+const LAST_PIPELINE_METADATA_PATH = Ref{String}("")
+const LAST_PIPELINE_LOCK = ReentrantLock()
 
 
 ### Constants
@@ -62,6 +68,181 @@ const POLL_LOG_EVERY_S = 2.0            # each 2s in DEBUG
 
 # (optional) avoid qmlfunction re-registration errors if you restart GUI in same Julia session
 const _QML_FUNCS_REGISTERED = Ref(false)
+
+
+const SNAPSHOT_RENDER_BUSY = Threads.Atomic{Bool}(false)
+const SNAPSHOT_RENDER_RESULT = Ref{String}("")
+const SNAPSHOT_RENDER_LOCK = ReentrantLock()
+
+const LAST_SIMULATION_VIEWER_INFO = Ref{Any}(nothing)
+
+# function _simulation_viewer_manifest_path()
+#     workspace = ""
+#     if isdefined(@__MODULE__, :propmap)
+#         pm = getfield(@__MODULE__, :propmap)
+#         workspace = strip(String(get(pm, "workspace_dir", "")))
+#     end
+#     return isempty(workspace) ? "" : joinpath(workspace, ".sophysm_last_simulation.json")
+# end
+
+function _simulation_viewer_manifest_path()
+    workspace = ""
+
+    if isdefined(@__MODULE__, :propmap)
+        pm = getfield(@__MODULE__, :propmap)
+
+        workspace_value = get(pm, "workspace_dir", "")
+
+        # propmap stores Observables, not always plain Strings.
+        if workspace_value isa Observable
+            workspace_value = workspace_value[]
+        end
+
+        if workspace_value !== nothing
+            workspace = strip(string(workspace_value))
+        end
+    end
+
+    return isempty(workspace) ? "" :
+        joinpath(abspath(workspace), ".sophysm_last_simulation.json")
+end
+
+function _remember_simulation_viewer_info!(result, output_path::AbstractString, input_image_path::AbstractString)
+    # Store only successful J-Space runs; a failed run must not replace the
+    # most recent successful result that the user can still reopen.
+    hasproperty(result, :jspace_ok) && result.jspace_ok || return nothing
+
+    output_dir = hasproperty(result, :jspace_dir) ? String(something(result.jspace_dir, "")) : ""
+    isempty(output_dir) && return nothing
+
+    # CellposeJLSegmentation writes <graph_base>_node_metadata.csv, where
+    # graph_base is the segmentation output name with the trailing '_seg'
+    # removed. This follows the node-metadata naming used by the workflow.
+    segmentation_base = splitext(String(output_path))[1]
+    endswith(segmentation_base, "_seg") && (segmentation_base = segmentation_base[1:end-4])
+    metadata_path = segmentation_base * "_node_metadata.csv"
+
+    info = Dict{String,Any}(
+        "available" => true,
+        "output_dir" => abspath(output_dir),
+        "node_metadata_path" => abspath(metadata_path),
+        "input_image_path" => abspath(String(input_image_path)),
+    )
+    LAST_SIMULATION_VIEWER_INFO[] = info
+
+    # Persist the pointer in the active SOPHYSM workspace so the reopen button
+    # can be restored when the GUI is started again.
+    manifest = _simulation_viewer_manifest_path()
+    if !isempty(manifest)
+        try
+            mkpath(dirname(manifest))
+            open(manifest, "w") do io
+                JSON.print(io, info)
+            end
+        catch err
+            @warn "Could not persist the last simulation result pointer" exception=(err, catch_backtrace())
+        end
+    end
+    return nothing
+end
+
+function get_last_simulation_result_info_json()
+    info = LAST_SIMULATION_VIEWER_INFO[]
+    if info === nothing
+        manifest = _simulation_viewer_manifest_path()
+        if !isempty(manifest) && isfile(manifest)
+            try
+                info = JSON.parsefile(manifest)
+                LAST_SIMULATION_VIEWER_INFO[] = info
+            catch err
+                @warn "Could not read the last simulation result pointer" exception=(err, catch_backtrace())
+            end
+        end
+    end
+
+    if info === nothing
+        return JSON.json(Dict("available" => false))
+    end
+
+    output_dir = String(get(info, "output_dir", ""))
+    metadata_path = String(get(info, "node_metadata_path", ""))
+    input_image = String(get(info, "input_image_path", ""))
+    # Keep the button enabled when at least one supported result source remains.
+    has_spatial = isfile(joinpath(output_dir, "spatial_snapshots.csv")) && isfile(metadata_path)
+    has_population = isfile(joinpath(output_dir, "subpop_counts.csv"))
+    available = isdir(output_dir) && (has_spatial || has_population)
+
+    return JSON.json(Dict(
+        "available" => available,
+        "output_dir" => output_dir,
+        "node_metadata_path" => metadata_path,
+        "input_image_path" => input_image,
+    ))
+end
+
+function get_last_pipeline_result_json()
+    lock(LAST_PIPELINE_LOCK) do
+        res = LAST_PIPELINE_RESULT[]
+        res === nothing && return JSON.json(Dict("available" => false))
+        return JSON.json(Dict(
+            "available" => true,
+            "jspace_ok" => res.jspace_ok,
+            "segmentation_png" => res.segmentation_png,
+            "jspace_error" => res.jspace_error,
+            "jspace_dir" => res.jspace_dir,
+            "adjacency_path" => res.adjacency_path,
+            "node_metadata_path" => LAST_PIPELINE_METADATA_PATH[],
+            "n_nodes" => res.n_nodes,
+            "n_edges" => res.n_edges,
+            "n_components" => res.n_components,
+            "seconds" => res.seconds,
+        ))
+    end
+end
+
+get_simulation_viewer_info(output_dir, metadata_path) =
+    SimulationViewer.simulation_viewer_info(String(output_dir), String(metadata_path))
+
+render_population_dynamics(output_dir) =
+    SimulationViewer.render_population_dynamics(String(output_dir))
+
+function start_spatial_snapshot_render(output_dir, metadata_path, time_value)
+    Threads.atomic_xchg!(SNAPSHOT_RENDER_BUSY, true) && return "BUSY"
+    lock(SNAPSHOT_RENDER_LOCK) do
+        SNAPSHOT_RENDER_RESULT[] = ""
+    end
+    Threads.@spawn begin
+        result = try
+            path = SimulationViewer.render_spatial_snapshot(
+                String(output_dir), String(metadata_path), Float64(time_value))
+            JSON.json(Dict("ok" => true, "path" => path, "time" => Float64(time_value), "error" => ""))
+        catch err
+            JSON.json(Dict("ok" => false, "path" => "", "time" => Float64(time_value),
+                           "error" => sprint(showerror, err, catch_backtrace())))
+        end
+        lock(SNAPSHOT_RENDER_LOCK) do
+            SNAPSHOT_RENDER_RESULT[] = result
+        end
+        SNAPSHOT_RENDER_BUSY[] = false
+    end
+    return "STARTED"
+end
+
+function check_spatial_snapshot_render_status()
+    SNAPSHOT_RENDER_BUSY[] && return ""
+    return lock(SNAPSHOT_RENDER_LOCK) do
+        result = SNAPSHOT_RENDER_RESULT[]
+        SNAPSHOT_RENDER_RESULT[] = ""
+        result
+    end
+end
+
+
+function _node_metadata_path(output_path::AbstractString)
+    base = splitext(abspath(output_path))[1]
+    endswith(base, "_seg") && (base = base[1:end-4])
+    return base * "_node_metadata.csv"
+end
 
 """
     perform_warmup()
@@ -287,7 +468,7 @@ function _fill_from_propmap!(obj, prefix::String)
 end
 
 # mode: "segment" | "simulate" | "both"
-function config_from_propmap(mode::String, img::String, output::String)
+function config_from_propmap(mode::String, img::String, output::String, settings_json::String = "")
     base = splitext(output)[1]
     endswith(base, "_seg") && (base = base[1:end-4])
     jroot = pkgdir(J_Space)
@@ -313,6 +494,8 @@ function config_from_propmap(mode::String, img::String, output::String)
     _fill_from_propmap!(cfg.jspace_config, "js_")
     _fill_from_propmap!(cfg.jspace_params, "js_")
 
+    _apply_jspace_form_json!(cfg, settings_json)
+
     jc = cfg.jspace_config
     jc.path_to_save_files === nothing && (jc.path_to_save_files = base * "_jspace_output")
     jc.path_to_save_plot  === nothing && (jc.path_to_save_plot  = base * "_jspace_plot")
@@ -324,30 +507,102 @@ function config_from_propmap(mode::String, img::String, output::String)
 end
 
 # --- job: stessa struttura di start_async_job (ramo "spawn") -----------------
-function start_pipeline_job(mode, img, output)
+# function start_pipeline_job(mode, img, output)
+#     if IS_BUSY[] || Threads.atomic_xchg!(IS_BUSY, true)
+#         s_log_message("@warn", "[UI] Job Refused, system is already busy.")
+#         return -1
+#     end
+#     mode_s, img_s, out_s = String(mode), normalize_file_path(img), normalize_file_path(output)
+
+#     JOB_METHOD[] = "pipeline_" * mode_s
+#     JOB_KIND[]   = "spawn"
+#     JOB_TASK[]   = nothing
+#     JOB_START_NS[] = time_ns()
+#     lock(JOB_LOCK) do
+#         JOB_RESULT[] = ""
+#     end
+#     _log_state_change("started")
+
+#     JOB_TASK[] = Threads.@spawn begin
+#         try
+#             res = run_pipeline(config_from_propmap(mode_s, img_s, out_s))
+#             lock(JOB_LOCK) do
+#                 JOB_RESULT[] = res.jspace_ok === false ? "ERROR_JSPACE" : out_s
+#             end
+#         catch err
+#             s_log_message("@error", "[PIPELINE ERROR] $err")
+#             lock(JOB_LOCK) do
+#                 JOB_RESULT[] = "ERROR"
+#             end
+#         finally
+#             IS_BUSY[] = false
+#             JOB_START_NS[] = 0
+#             JOB_METHOD[] = ""
+#             JOB_KIND[] = ""
+#         end
+#     end
+#     return 0
+# end
+
+function start_pipeline_job(mode, img, output, settings_json = "")
     if IS_BUSY[] || Threads.atomic_xchg!(IS_BUSY, true)
         s_log_message("@warn", "[UI] Job Refused, system is already busy.")
         return -1
     end
-    mode_s, img_s, out_s = String(mode), normalize_file_path(img), normalize_file_path(output)
+
+    mode_s = String(mode)
+    img_s = normalize_file_path(img)
+    out_s = normalize_file_path(output)
+    settings_s = String(settings_json)
+
+    # Read the GUI form and propmap before spawning: the task gets a stable config.
+    local cfg
+    try
+        cfg = config_from_propmap(mode_s, img_s, out_s, settings_s)
+    catch err
+        IS_BUSY[] = false
+        s_log_message("@error", "[PIPELINE CONFIG ERROR] $err")
+        return -1
+    end
 
     JOB_METHOD[] = "pipeline_" * mode_s
-    JOB_KIND[]   = "spawn"
-    JOB_TASK[]   = nothing
+    JOB_KIND[] = "spawn"
+    JOB_TASK[] = nothing
     JOB_START_NS[] = time_ns()
     lock(JOB_LOCK) do
         JOB_RESULT[] = ""
     end
-    _log_state_change("started")
+    lock(LAST_PIPELINE_LOCK) do
+        LAST_PIPELINE_RESULT[] = nothing
+        LAST_PIPELINE_OUTPUT_PATH[] = out_s
+        LAST_PIPELINE_METADATA_PATH[] = _node_metadata_path(out_s)
+    end
 
     JOB_TASK[] = Threads.@spawn begin
         try
-            res = run_pipeline(config_from_propmap(mode_s, img_s, out_s))
+            res = run_pipeline(cfg)
+            if res.jspace_ok
+                _remember_simulation_viewer_info!(res, out_s, img_s)
+            end
+            lock(LAST_PIPELINE_LOCK) do
+                LAST_PIPELINE_RESULT[] = res
+            end
+
+            if res.jspace_ok === true && res.jspace_dir !== nothing
+                try
+                    vis = SimulationViewer.prepare_initial_visualizations(
+                        res.jspace_dir, LAST_PIPELINE_METADATA_PATH[])
+                    foreach(msg -> s_log_message("@warn", "[VIEWER] " * msg), vis.errors)
+                catch viserr
+                    s_log_message("@warn", "[VIEWER] Initial rendering failed: " * sprint(showerror, viserr))
+                end
+            end
+
             lock(JOB_LOCK) do
                 JOB_RESULT[] = res.jspace_ok === false ? "ERROR_JSPACE" : out_s
             end
         catch err
-            s_log_message("@error", "[PIPELINE ERROR] $err")
+            s_log_message("@error", "[PIPELINE ERROR] " * sprint(showerror, err, catch_backtrace()))
             lock(JOB_LOCK) do
                 JOB_RESULT[] = "ERROR"
             end
@@ -737,6 +992,15 @@ function start_GUI()
         qmlfunction("has_jspace_adjacency", has_jspace_adjacency)
 
         qmlfunction("start_pipeline_job", start_pipeline_job)
+
+        qmlfunction("get_jspace_form_defaults_json", get_jspace_form_defaults_json)
+        qmlfunction("get_last_pipeline_result_json", get_last_pipeline_result_json)
+        qmlfunction("get_simulation_viewer_info", get_simulation_viewer_info)
+        qmlfunction("render_population_dynamics", render_population_dynamics)
+        qmlfunction("start_spatial_snapshot_render", start_spatial_snapshot_render)
+        qmlfunction("check_spatial_snapshot_render_status", check_spatial_snapshot_render_status)
+
+        qmlfunction("get_last_simulation_result_info_json", get_last_simulation_result_info_json)
         _QML_FUNCS_REGISTERED[] = true
     end
 
@@ -791,7 +1055,11 @@ function start_GUI()
 end
 
 """
-    start_tessellation(img_path, output_path)
+    start_tessellation(img_path::AbstractString, output_path::AbstractString)
+
+Run the GUI graph/tessellation segmentation helper for an image and save the associated outputs.
+
+This helper reads segmentation thresholds from the GUI `propmap`; it is intended for the interactive application after GUI initialization, not as a standalone replacement for `run_pipeline`.
 """
 function start_tessellation(img_path::AbstractString, output_path::AbstractString)
     try

@@ -12,7 +12,8 @@ export PipelineResult, run_pipeline, read_adjacency
 const _CONFIG_SECTIONS = Dict(
     "Config" => (:seed, :generate_reference, :path_reference, :path_to_save_files,
                  :path_to_save_plot, :Path_to_Graph,
-                 :Tree_Driver_Configure, :edgelist_treedriver, :driver_birth_rates),
+                 :Tree_Driver_Configure, :edgelist_treedriver, :driver_birth_rates, 
+                 :Initial_tumor_nodes),
     "OutputGT" => (:Tree_Newick, :Final_configuration, :Driver_list, :Driver_Tree),
     "FileOutputExperiments" => (:Single_cell_fasta, :Single_cell_noise, :VAF_GT,
                                 :Bulk_noise, :Alignment),
@@ -23,7 +24,7 @@ const _PARAM_SECTIONS = Dict(
     "Graph" => (:N_starting_cells,),                    
     "Dynamic" => (:Model, :Max_time, :rate_birth, :rate_death, :rate_migration,
                   :drive_mut_rate, :average_driver_mut_rate, :std_driver_mut_rate,
-                  :t_bottleneck, :ratio_bottleneck),
+                  :t_bottleneck, :ratio_bottleneck, :subpopulation_dt),
     "Sampling" => (:Random_sampling, :num_cell, :pos_center, :radius_sampling),
     "MolecularEvolution" => (:length_genome, :prob_base, :type_isa, :neut_mut_rate,
                              :approx_snv_indel, :sub_model, :indel_size,
@@ -51,6 +52,97 @@ end
 # ===========================================================================
 # 2) Utility TOML
 # ===========================================================================
+
+
+function _jspace_form_toml_paths()
+    jroot = pkgdir(J_Space)
+
+    default_ppath = joinpath(jroot, "Parameters.toml")
+    default_cpath = joinpath(jroot, "Config.toml")
+
+    # propmap è una variabile globale del modulo SOPHYSM,
+    # inizializzata in SOPHYSM.jl.
+    pm = isdefined(@__MODULE__, :propmap) ?
+         getfield(@__MODULE__, :propmap) :
+         nothing
+
+    # Recupera un percorso personalizzato, se presente.
+    # Se la chiave manca o contiene una stringa vuota,
+    # utilizza il percorso predefinito.
+    function configured_path(pm, key, fallback)
+        pm === nothing && return fallback
+
+        value = get(pm, key, fallback)
+        value === nothing && return fallback
+
+        path = strip(String(value))
+        return isempty(path) ? fallback : path
+    end
+
+    ppath = configured_path(pm, "jspace_param_toml", default_ppath)
+    cpath = configured_path(pm, "jspace_config_toml", default_cpath)
+
+    return abspath(ppath), abspath(cpath)
+end
+
+
+function _first_toml_table(toml::AbstractDict, section::String)
+    value = get(toml, section, Dict{String,Any}())
+
+    if value isa AbstractVector
+        isempty(value) && return Dict{String,Any}()
+
+        first(value) isa AbstractDict ||
+            throw(ArgumentError("TOML section '$section' is not a table"))
+
+        return first(value)
+    end
+
+    return value isa AbstractDict ? value : Dict{String,Any}()
+end
+
+
+function get_jspace_form_defaults_json()
+    ppath, cpath = _jspace_form_toml_paths()
+
+    isfile(ppath) ||
+        error("J-Space Parameters.toml not found: $ppath")
+
+    isfile(cpath) ||
+        error("J-Space Config.toml not found: $cpath")
+
+    p = TOML.parsefile(ppath)
+    c = TOML.parsefile(cpath)
+
+    parameter_sections = (
+        "Graph",
+        "Dynamic",
+        "Sampling",
+        "MolecularEvolution",
+        "BulkExperiment",
+        "ART",
+    )
+
+    config_sections = (
+        "Config",
+        "OutputGT",
+        "FileOutputExperiments",
+        "FileOutputPlot",
+    )
+
+    defaults = Dict{String,Any}(
+        "Parameters" => Dict(
+            section => _first_toml_table(p, section)
+            for section in parameter_sections
+        ),
+        "Config" => Dict(
+            section => _first_toml_table(c, section)
+            for section in config_sections
+        ),
+    )
+
+    return JSON.json(defaults)
+end
 
 # J-Space TOML files use arrays of tables ([[Section]]): dict[section] = [Dict(...)]
 function _set!(dict::AbstractDict, section::AbstractString, key::AbstractString, value)
@@ -177,6 +269,23 @@ Segmentation-related fields are `nothing` if `run_sophysm = false`; J-Space-rela
 fields are `nothing` if `run_jspace = false`. A J-Space error does not invalidate
 the segmentation: `jspace_ok = false` and `jspace_error` contains the details.
 """
+
+"""
+    PipelineResult
+
+Summary returned by `run_pipeline`.
+
+- `segmentation_png`: segmentation image path, or `nothing` if segmentation was skipped (`run_sophysm = false`).
+- `adjacency_path`: generated binary adjacency-matrix path, or `nothing` if segmentation was skipped.
+- `adjacency`: normalized adjacency matrix, or `nothing` if segmentation was skipped.
+- `n_nodes`, `n_edges`, `n_components`: graph size and connectivity summary.
+- `jspace_ok`: `true` on success, `false` when the J-Space stage fails, or `nothing` when J-Space was skipped (`run_jspace = false`).
+- `jspace_error`: error details when the J-Space stage fails.
+- `jspace_dir`: J-Space output directory when available.
+- `seconds`: total elapsed pipeline time.
+
+Input-validation and segmentation failures throw exceptions. A failure confined to the J-Space stage is captured in `jspace_ok` and `jspace_error`.
+"""
 struct PipelineResult
     segmentation_png::Union{String,Nothing}
     adjacency_path::Union{String,Nothing}
@@ -188,6 +297,60 @@ struct PipelineResult
     jspace_error::Union{String,Nothing}
     jspace_dir::Union{String,Nothing}
     seconds::Float64
+end
+
+#
+# Conversion helpers for dialog
+#
+
+function _convert_form_value(value, field_type::Type)
+    T = Base.nonmissingtype(field_type)
+    value === nothing && return nothing
+
+    if T === String
+        return String(value)
+    elseif T === Bool
+        return Bool(value)
+    elseif T <: Integer
+        return Int(round(value))
+    elseif T <: AbstractFloat
+        return Float64(value)
+    elseif T <: AbstractVector
+        E = eltype(T)
+        return E.(value)
+    else
+        return convert(T, value)
+    end
+end
+
+function _apply_form_section!(target, section_values, fields)
+    section_values isa AbstractDict || return target
+    for field in fields
+        key = String(field)
+        haskey(section_values, key) || continue
+        value = section_values[key]
+        value === nothing && continue
+        T = fieldtype(typeof(target), field)
+        setfield!(target, field, _convert_form_value(value, T))
+    end
+    return target
+end
+
+function _apply_jspace_form_json!(cfg::PipelineConfig, settings_json::AbstractString)
+    isempty(strip(settings_json)) && return cfg
+    settings = JSON.parse(settings_json)
+    pvalues = get(settings, "Parameters", Dict{String,Any}())
+    cvalues = get(settings, "Config", Dict{String,Any}())
+
+    for (section, fields) in _PARAM_SECTIONS
+        _apply_form_section!(cfg.jspace_params,
+            get(pvalues, section, Dict{String,Any}()), fields)
+    end
+    for (section, fields) in _CONFIG_SECTIONS
+        _apply_form_section!(cfg.jspace_config,
+            get(cvalues, section, Dict{String,Any}()), fields)
+    end
+    return cfg
 end
 
 # ===========================================================================
@@ -284,13 +447,21 @@ end
 # ===========================================================================
 
 # Return the directory of the J-Space output
-function _run_jspace(cfg::PipelineConfig, adj_path::Union{String,Nothing})
+function _run_jspace(cfg::PipelineConfig, adj_path::Union{String,Nothing}, 
+    n_nodes::Union{Int,Nothing} = nothing)
     jc, jp = cfg.jspace_config, cfg.jspace_params
 
     Par  = TOML.parsefile(abspath(cfg.param_toml_path))
     Conf = TOML.parsefile(abspath(cfg.config_toml_path))
     _apply_struct!(Par,  _PARAM_SECTIONS,  jp)
     _apply_struct!(Conf, _CONFIG_SECTIONS, jc)
+
+    # Automatically synchronize the number of starting cells
+    # with the number of nodes in the generated adjacency matrix.
+    if n_nodes !== nothing
+        _set!(Par, "Graph", "N_starting_cells", n_nodes)
+        @info "[PIPELINE] J-Space N_starting_cells synchronized with graph" n_nodes
+    end
 
     if cfg.run_sophysm
         # J-Space read the matrix wrote by SOPHYSM
@@ -310,6 +481,16 @@ function _run_jspace(cfg::PipelineConfig, adj_path::Union{String,Nothing})
     (graph_path isa AbstractString && isfile(graph_path)) ||
         error("Adjacency matrix for J-Space not found: \"$graph_path\" " *
               "(Path_to_Graph in Config.toml o jspace_config.Path_to_Graph)")
+
+
+    # This way every simulation will have N_starting_cells = n_nodes of the graph
+    # Add an if check if the behavior expected changes
+    if n_nodes === nothing
+        A = read_adjacency(graph_path)
+        n_nodes = size(A, 1)
+    end
+
+    _set!(Par, "Graph", "N_starting_cells", n_nodes)
 
     # TOML files actually used, saved alongside the outputs
     files_dir = Conf["Config"][1]["path_to_save_files"]
@@ -337,12 +518,16 @@ end
 # 8) API
 # ===========================================================================
 
+
 """
     run_pipeline(cfg::PipelineConfig) -> PipelineResult
 
-Segmentation (if `cfg.run_sophysm`) + J-Space (if `cfg.run_jspace`).
-If segmentation fails, an error is thrown; if only J-Space fails, the result
-is returned with `jspace_ok = false`.
+Execute the requested SOPHYSM and J-Space stages.
+
+- If `cfg.run_sophysm` is true, run native Cellpose.jl segmentation and generate a normalized binary adjacency matrix.
+- If `cfg.run_jspace` is true, merge non-`nothing` J-Space overrides with the base TOML files and call J-Space.
+
+The function is synchronous. Validation and segmentation errors are thrown. A J-Space-stage error is captured in the returned `PipelineResult` (`jspace_ok == false`, `jspace_error` contains the diagnostic), so completed segmentation outputs remain available.
 """
 function run_pipeline(cfg::PipelineConfig)::PipelineResult
     _check_section_maps()
@@ -378,7 +563,7 @@ function run_pipeline(cfg::PipelineConfig)::PipelineResult
     jspace_dir = nothing
     if cfg.run_jspace
         try
-            jspace_dir = _run_jspace(cfg, adj_path)
+            jspace_dir = _run_jspace(cfg, adj_path, n_nodes)
             jspace_ok = true
         catch e
             jspace_ok = false

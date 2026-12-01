@@ -23,6 +23,7 @@ export cellpose_masks_to_dataframes,
   adjacency_from_edges_weight,
   save_adjacency_matrix,
   save_jspace_adjacency_matrix,
+  save_node_metadata,
   save_segmented_png_from_masks,
   graph_overlay_paths,
   render_graph_overlay_images,
@@ -774,6 +775,57 @@ function save_jspace_adjacency_matrix(
 
   return String(filepath)
 end
+
+
+
+"""
+    save_node_metadata(df_total, filepath; image_height, image_width)
+
+Save the metadata that links J-Space graph node IDs to the original Cellpose
+segmentation. `node_id` is the row index in `df_total`, exactly matching the
+index used by `save_jspace_adjacency_matrix`.
+
+Coordinates use image convention: x = column, y = row, in pixels.
+"""
+function save_node_metadata(
+    df_total::DataFrame,
+    filepath::AbstractString;
+    image_height::Integer,
+    image_width::Integer,
+)
+    required = (:label, :centroid, :area, :is_cell)
+    missing_cols = filter(c -> !(c in propertynames(df_total)), required)
+    isempty(missing_cols) ||
+        throw(ArgumentError("df_total is missing columns: $(missing_cols)"))
+
+    n = nrow(df_total)
+    node_id = collect(1:n)
+    labels = Int.(df_total.label)
+    x = Vector{Float64}(undef, n)
+    y = Vector{Float64}(undef, n)
+
+    for i in 1:n
+        row, col = Tuple(df_total.centroid[i])
+        x[i] = Float64(col)
+        y[i] = Float64(row)
+    end
+
+    metadata = DataFrame(
+        node_id = node_id,
+        label = labels,
+        x = x,
+        y = y,
+        area = Float64.(df_total.area),
+        is_cell = Bool.(df_total.is_cell),
+        image_width = fill(Int(image_width), n),
+        image_height = fill(Int(image_height), n),
+    )
+
+    mkpath(dirname(abspath(filepath)))
+    CSV.write(filepath, metadata)
+    return String(filepath)
+end
+
 
 
 end # module
