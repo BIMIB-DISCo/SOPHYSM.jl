@@ -22,7 +22,7 @@ const _CONFIG_SECTIONS = Dict(
 
 const _PARAM_SECTIONS = Dict(
     "Graph" => (:N_starting_cells,),                    
-    "Dynamic" => (:Model, :Max_time, :rate_birth, :rate_death, :rate_migration,
+    "Dynamic" => (:Model, :Max_time, :rate_birth, :rate_birth_tumor, :rate_death, :rate_migration,
                   :drive_mut_rate, :average_driver_mut_rate, :std_driver_mut_rate,
                   :t_bottleneck, :ratio_bottleneck, :subpopulation_dt),
     "Sampling" => (:Random_sampling, :num_cell, :pos_center, :radius_sampling),
@@ -497,6 +497,8 @@ function _run_jspace(cfg::PipelineConfig, adj_path::Union{String,Nothing},
     pfile = _write_toml(joinpath(files_dir, "Parameters_used.toml"), Par)
     cfile = _write_toml(joinpath(files_dir, "Config_used.toml"), Conf)
 
+    jspace_log = joinpath(files_dir, "JSpace.log")
+
     # cwd = J-Space repository: required for relative paths written in J-Space (./utility/...).
     # Note: J-Space writes Reference.fasta to cwd, i.e. the package directory.
     root = pkgdir(J_Space)
@@ -506,13 +508,81 @@ function _run_jspace(cfg::PipelineConfig, adj_path::Union{String,Nothing},
     takes_adj = hasmethod(J_Space.Start_J_Space_new, Tuple{String,String}, (:adjacency_path,))
     cd(root) do
         if takes_adj
-            J_Space.Start_J_Space_new(pfile, cfile, graph_path)
+            # J_Space.Start_J_Space_new(pfile, cfile, graph_path)
+            open(jspace_log, "w") do log_io
+                println(log_io, "=== J-Space simulation started ===")
+                println(log_io, "Parameters: ", pfile)
+                println(log_io, "Configuration: ", cfile)
+                println(log_io, "Adjacency matrix: ", graph_path)
+                flush(log_io)
+
+                try
+                    with_logger(SimpleLogger(log_io)) do
+                        redirect_stdout(log_io) do
+                            redirect_stderr(log_io) do
+                                cd(root) do
+                                    J_Space.Start_J_Space_new(
+                                        pfile,
+                                        cfile,
+                                        graph_path
+                                    )
+                                end
+                            end
+                        end
+                    end
+
+                    println(log_io, "\n=== J-Space simulation completed ===")
+
+                catch err
+                    println(log_io, "\n=== J-Space simulation failed ===")
+                    showerror(log_io, err, catch_backtrace())
+                    println(log_io)
+                    rethrow()
+                end
+            end
         else
-            J_Space.Start_J_Space_new(pfile, cfile)
+            # J_Space.Start_J_Space_new(pfile, cfile)
+            open(jspace_log, "w") do log_io
+                println(log_io, "=== J-Space simulation started ===")
+                println(log_io, "Parameters: ", pfile)
+                println(log_io, "Configuration: ", cfile)
+                flush(log_io)
+
+                try
+                    with_logger(SimpleLogger(log_io)) do
+                        redirect_stdout(log_io) do
+                            redirect_stderr(log_io) do
+                                cd(root) do
+                                    J_Space.Start_J_Space_new(
+                                        pfile,
+                                        cfile
+                                    )
+                                end
+                            end
+                        end
+                    end
+
+                    println(log_io, "\n=== J-Space simulation completed ===")
+
+                catch err
+                    println(log_io, "\n=== J-Space simulation failed ===")
+                    showerror(log_io, err, catch_backtrace())
+                    println(log_io)
+                    rethrow()
+                end
+            end
         end
     end
     return files_dir
 end
+
+# Exception handler
+struct PipelineStageError <: Exception
+    stage::String
+    detail::String
+end
+
+Base.showerror(io::IO, err::PipelineStageError) = print(io, err.detail)
 
 # ===========================================================================
 # 8) API
@@ -530,8 +600,17 @@ Execute the requested SOPHYSM and J-Space stages.
 The function is synchronous. Validation and segmentation errors are thrown. A J-Space-stage error is captured in the returned `PipelineResult` (`jspace_ok == false`, `jspace_error` contains the diagnostic), so completed segmentation outputs remain available.
 """
 function run_pipeline(cfg::PipelineConfig)::PipelineResult
-    _check_section_maps()
-    _validate(cfg)
+    try
+        _check_section_maps()
+        _validate(cfg)
+    catch err
+        throw(PipelineStageError(
+            "validation",
+            sprint(showerror, err, catch_backtrace())
+        ))
+    end
+
+
     t0 = time()
     sp = cfg.sophysm
 
@@ -548,14 +627,20 @@ function run_pipeline(cfg::PipelineConfig)::PipelineResult
         mkpath(dirname(seg_png))
         mkpath(dirname(adj_path))
 
-        A = _run_segmentation(cfg, seg_png, adj_path)
-        n_nodes = size(A, 1)
-        n_edges = sum(A) ÷ 2
-        n_comp  = _count_components(A)
-        @info "[PIPELINE] Graph: $n_nodes nodes, $n_edges edges, $n_comp connetcted components"
-        n_nodes == 0 && @warn "No region over the min_threshold: the graph is empty"
-        n_comp > 1 &&
-            @warn "Not connected graph: growth remains confined to the founder cell's connected component"
+        try 
+            A = _run_segmentation(cfg, seg_png, adj_path)
+            n_nodes = size(A, 1)
+            n_edges = sum(A) ÷ 2
+            n_comp  = _count_components(A)
+            @info "[PIPELINE] Graph: $n_nodes nodes, $n_edges edges, $n_comp connetcted components"
+
+            n_nodes == 0 && @warn "No region over the min_threshold: the graph is empty"
+            n_comp > 1 &&
+                @warn "Not connected graph: growth remains confined to the founder cell's connected component"
+                
+        catch err
+            throw(PipelineStageError("segmentation", sprint(showerror, err, catch_backtrace())))
+        end
     end
 
     jspace_ok = nothing

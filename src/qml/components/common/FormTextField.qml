@@ -14,10 +14,15 @@ TextField {
     rightPadding: 10
     font.pixelSize: 12
 
+    readonly property bool hasValidationError:
+        root.parent && root.parent.hasValidationError === true
+
     background: Rectangle {
         radius: 5
         color: root.readOnly ? "#242930" : "#292f38"
-        border.width: 1
-        border.color: root.activeFocus ? "#ff8c42" : "#4b5563"
+        border.width: root.hasValidationError ? 1.5 : 1
+        border.color: root.hasValidationError
+            ? "#bd5555"
+            : (root.activeFocus ? "#ff8c42" : "#4b5563")
     }
 }

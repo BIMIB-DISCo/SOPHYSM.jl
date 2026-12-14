@@ -15,12 +15,18 @@ Item {
     property bool isDarkTheme: true
     property var settings: ({ "Parameters": ({}), "Config": ({}) })
     property var defaults: ({ "Parameters": ({}), "Config": ({}) })
-    // Only edited fields are sent to Julia; unedited TOML values remain intact.
+    // Only edited fields are sent to Julia, unedited TOML values remain intact.
     property var overrides: ({ "Parameters": ({}), "Config": ({}) })
+    // Last successfully applied configuration.
+    property var committedSettings: ({ "Parameters": ({}), "Config": ({}) })
+    property var committedOverrides: ({ "Parameters": ({}), "Config": ({}) })
     property bool loaded: false
     property string loadError: ""
+    property var validationErrors: ({})
     property string validationMessage: ""
     property int fieldColumns: formPopup.width >= 920 ? 3 : (formPopup.width >= 640 ? 2 : 1)
+
+    readonly property bool hasValidationErrors: Object.keys(root.validationErrors).length > 0
 
     signal settingsApplied(string settingsJson)
 
@@ -31,11 +37,16 @@ Item {
     function openForm() {
         if (!loaded)
             loadTomlDefaults();
+
+        validationErrors = ({});
         validationMessage = "";
         formPopup.open();
+
+        Qt.callLater(function() {
+            root.revalidateAllFields();
+        });
     }
 
-    // Keep the familiar API used by the main window and previous integration.
     function open() { openForm(); }
     function close() { formPopup.close(); }
 
@@ -46,6 +57,8 @@ Item {
             defaults = parsed;
             settings = cloneObject(parsed);
             overrides = { "Parameters": ({}), "Config": ({}) };
+            committedSettings = cloneObject(parsed);
+            committedOverrides = { "Parameters": ({}), "Config": ({}) };
             loaded = true;
             loadError = "";
         } catch (e) {
@@ -53,6 +66,8 @@ Item {
             Julia.log_message("@error", loadError);
             defaults = { "Parameters": ({}), "Config": ({}) };
             settings = cloneObject(defaults);
+            committedSettings = cloneObject(defaults);
+            committedOverrides = { "Parameters": ({}), "Config": ({}) };
             loaded = false;
         }
     }
@@ -73,37 +88,84 @@ Item {
     }
 
     function setValue(top, section, key, newValue) {
-        var copy = cloneObject(settings);
-        if (!copy[top]) copy[top] = {};
-        if (!copy[top][section]) copy[top][section] = {};
-        copy[top][section][key] = newValue;
-        settings = copy;
 
+        // Update only the selected setting in place.
+        if (!settings[top])
+            settings[top] = {};
+
+        if (!settings[top][section])
+            settings[top][section] = {};
+
+        settings[top][section][key] = newValue;
+
+        // Update the overrides independently.
         var changed = cloneObject(overrides);
-        if (!changed[top]) changed[top] = {};
-        if (!changed[top][section]) changed[top][section] = {};
+
+        if (!changed[top])
+            changed[top] = {};
+
+        if (!changed[top][section])
+            changed[top][section] = {};
 
         var original = defaultValue(top, section, key);
-        if (original !== undefined && JSON.stringify(original) === JSON.stringify(newValue)) {
+
+        if (original !== undefined &&
+                JSON.stringify(original) === JSON.stringify(newValue)) {
+
             delete changed[top][section][key];
+
         } else {
+
             changed[top][section][key] = newValue;
         }
+
         overrides = changed;
     }
 
     function parseList(text, integerValues) {
         var trimmed = String(text).trim();
-        if (trimmed === "") return [];
+
+        if (trimmed === "") {
+            return {
+                valid: true,
+                values: [],
+                message: ""
+            };
+        }
         var parts = trimmed.split(",");
         var result = [];
+
         for (var i = 0; i < parts.length; ++i) {
-            var n = Number(parts[i].trim());
-            if (!isFinite(n))
-                throw new Error("Invalid list value: " + parts[i]);
+            var token = parts[i].trim();
+
+            if (token === "") {
+                return {
+                    valid: false,
+                    values: [],
+                    message: "Empty value at position " + (i + 1) + "."
+                };
+            }
+
+            var n = Number(token)
+
+            if (!isFinite(n)){
+                return {
+                    valid: false,
+                    values: [],
+                    message: "Invalid value '" + token +
+                            "' at position " + (i + 1) + "."
+                };
+            }
+                
+
+
             result.push(integerValues ? Math.round(n) : n);
         }
-        return result;
+        return {
+            valid: true,
+            values: result,
+            message: ""
+        };
     }
 
     function listText(top, section, key, fallback) {
@@ -112,18 +174,140 @@ Item {
     }
 
     function numericValue(top, section, key, field, integerValues) {
-        var n = Number(field.text);
-        if (field.text.trim() === "" || !isFinite(n))
-            throw new Error("Enter a valid number for " + key + ".");
+        var raw = String(field.text).trim();
+        var n = Number(raw);
+
+        var id = validationKey(top, section, key);
+        
+        if (field.text.trim() === "" || !isFinite(n) || (integerValues && !Number.isInteger(n))){
+            setFieldValidationError( id, "Invalid value for " + key + ". Enter a valid " +
+                (integerValues ? "integer." : "number.")
+            );
+            return false;
+        }
+
+        clearFieldValidationError(id);
+
         setValue(top, section, key, integerValues ? Math.round(n) : n);
+
+        return true;
     }
 
     function updateListIfChanged(top, section, key, field, integerValues) {
-        var parsed = parseList(field.text, integerValues);
-        var current = value(top, section, key, []);
-        if (JSON.stringify(parsed) !== JSON.stringify(current))
-            setValue(top, section, key, parsed);
+
+        var id = root.validationKey(top, section, key);
+
+        var parsed = root.parseList(
+            field.text,
+            integerValues
+        );
+
+        if (!parsed.valid) {
+
+            root.setFieldValidationError(
+                id,
+                "Invalid list for " + key + ": " + parsed.message
+            );
+
+            return false;
+        }
+
+        // Clear only the error associated with this field.
+        root.clearFieldValidationError(id);
+
+        var current = root.value(top, section, key, []);
+
+        if (JSON.stringify(parsed.values) !== JSON.stringify(current)) {
+            root.setValue(top, section, key, parsed.values);
+        }
+
+        return true;
     }
+
+    function revalidateAllFields() {
+
+        var errors = ({});
+
+        function checkNumber(top, section, key, field, integerValues) {
+
+            var raw = String(field.text).trim();
+            var n = Number(raw);
+
+            if (raw === "" || !isFinite(n) ||
+                    (integerValues && Math.floor(n) !== n)) {
+
+                errors[root.validationKey(top, section, key)] =
+                    "Invalid value for " + key + ". Enter a valid " +
+                    (integerValues ? "integer." : "number.");
+            }
+        }
+
+        function checkList(top, section, key, field, integerValues) {
+
+            var parsed = root.parseList(field.text, integerValues);
+
+            if (!parsed.valid) {
+                errors[root.validationKey(top, section, key)] =
+                    "Invalid list for " + key + ": " + parsed.message;
+            }
+        }
+
+        // Spatial dynamics
+        checkNumber("Parameters", "Dynamic", "Max_time", maxTime, false);
+        checkNumber("Parameters", "Dynamic", "rate_birth", birthRate, false);
+        checkNumber("Parameters", "Dynamic", "rate_birth_tumor", tumorBirthRate, false);
+        checkNumber("Parameters", "Dynamic", "rate_death", deathRate, false);
+        checkNumber("Parameters", "Dynamic", "rate_migration", migrationRate, false);
+        checkNumber("Parameters", "Dynamic", "subpopulation_dt", subpopulationDt, false);
+        checkNumber("Parameters", "Dynamic", "drive_mut_rate", driverRate, false);
+        checkNumber("Parameters", "Dynamic", "average_driver_mut_rate", driverMean, false);
+        checkNumber("Parameters", "Dynamic", "std_driver_mut_rate", driverSd, false);
+
+        checkList("Parameters", "Dynamic", "t_bottleneck", bottleneckTimes, false);
+        checkList("Parameters", "Dynamic", "ratio_bottleneck", bottleneckRatios, false);
+
+        checkList("Config", "Config", "Initial_tumor_nodes", initialTumorNodes, true);
+
+        // Sampling
+        checkNumber("Parameters", "Sampling", "num_cell", sampleCount, true);
+        checkNumber("Parameters", "Sampling", "pos_center", sampleCenter, true);
+        checkNumber("Parameters", "Sampling", "radius_sampling", sampleRadius, true);
+
+        // Molecular evolution
+        checkNumber("Parameters", "MolecularEvolution", "length_genome", genomeLength, true);
+        checkNumber("Parameters", "MolecularEvolution", "neut_mut_rate", neutralRate, false);
+        checkNumber("Parameters", "MolecularEvolution", "indel_rate", indelRate, false);
+        checkNumber("Parameters", "MolecularEvolution", "mut_rate_avg", mutRateAvg, false);
+        checkNumber("Parameters", "MolecularEvolution", "ratio_background_signature", backgroundRatio, false);
+
+        // Bulk experiment
+        checkNumber("Parameters", "BulkExperiment", "coverage", coverage, false);
+        checkNumber("Parameters", "BulkExperiment", "FP", fp, false);
+        checkNumber("Parameters", "BulkExperiment", "FN", fn, false);
+
+        // ART
+        checkNumber("Parameters", "ART", "len_read", readLength, true);
+        checkNumber("Parameters", "ART", "tot_num_reads", totalReads, true);
+        checkNumber("Parameters", "ART", "paired_end", pairedEnd, true);
+        checkNumber("Parameters", "ART", "mate_pair", matePair, true);
+        checkNumber("Parameters", "ART", "mean_fragsize", meanFragment, true);
+        checkNumber("Parameters", "ART", "std_fragsize", sdFragment, true);
+
+        // Configuration
+        checkNumber("Config", "Config", "seed", seed, true);
+        checkNumber("Config", "Config", "generate_reference", generateReference, true);
+        checkNumber("Config", "Config", "Tree_Driver_Configure", driverTreeConfig, true);
+
+        checkList("Config", "FileOutputPlot", "Time_of_sampling", samplingTimes, false);
+
+        // Replace the entire error dictionary with the current validation state.
+        root.validationErrors = errors;
+        root.refreshValidationMessage();
+
+        return Object.keys(errors).length === 0;
+    }
+
+    
 
     function updateStringIfChanged(top, section, key, field) {
         var next = String(field.text).trim();
@@ -131,12 +315,79 @@ Item {
             setValue(top, section, key, next);
     }
 
+    function validationKey(top, section, key) {
+        return top + "." + section + "." + key;
+    }
+
+    function refreshValidationMessage() {
+        var keys = Object.keys(root.validationErrors);
+        var count = keys.length;
+
+        // root.validationMessage = keys.length > 0
+        //         ? root.validationErrors[keys[0]]
+        //         : "";
+        if (count === 0) {
+            root.validationMessage = "";
+        } else if (count === 1) {
+            root.validationMessage = root.validationErrors[keys[0]];
+        } else {
+            root.validationMessage =
+                "Several parameters contain invalid values. " +
+                "Correct the highlighted fields before applying.";
+        }
+    }
+
+    function setFieldValidationError(id, message) {
+        var updated = JSON.parse(
+            JSON.stringify(root.validationErrors)
+        );
+
+        updated[id] = message;
+        root.validationErrors = updated;
+
+        root.refreshValidationMessage();
+    }
+
+    function clearFieldValidationError(id) {
+        var updated = JSON.parse(
+            JSON.stringify(root.validationErrors)
+        );
+
+        delete updated[id];
+        root.validationErrors = updated;
+
+        root.refreshValidationMessage();
+    }
+
+    function hasFieldError(top, section, key) {
+        var id = root.validationKey(top, section, key);
+        return root.validationErrors[id] !== undefined;
+    }
+
+
+    function discardUnappliedChanges() {
+
+        // Restore the last successfully applied configuration.
+        settings = cloneObject(committedSettings);
+        overrides = cloneObject(committedOverrides);
+
+        // Remove all validation errors from the discarded draft.
+        validationErrors = ({});
+        validationMessage = "";
+    }
+
+
     function applyAndClose() {
+
+        if (!root.revalidateAllFields())
+            return false;
+
         try {
             // Commit every editor explicitly: this does not depend on whether
             // the focused TextField emitted editingFinished before the click.
             numericValue("Parameters", "Dynamic", "Max_time", maxTime, false);
             numericValue("Parameters", "Dynamic", "rate_birth", birthRate, false);
+            numericValue("Parameters", "Dynamic", "rate_birth_tumor", tumorBirthRate, false);
             numericValue("Parameters", "Dynamic", "rate_death", deathRate, false);
             numericValue("Parameters", "Dynamic", "rate_migration", migrationRate, false);
             numericValue("Parameters", "Dynamic", "subpopulation_dt", subpopulationDt, false);
@@ -170,9 +421,23 @@ Item {
             numericValue("Config", "Config", "Tree_Driver_Configure", driverTreeConfig, true);
             updateListIfChanged("Config", "FileOutputPlot", "Time_of_sampling", samplingTimes, false);
 
-            settingsApplied(JSON.stringify(overrides));
-            validationMessage = "Settings applied.";
+            // Final validation
+            if (!root.revalidateAllFields())
+                return false;
+
+            // Save the new committed configuration.
+            committedSettings = cloneObject(settings);
+            committedOverrides = cloneObject(overrides);
+
+            // Notify the main GUI.
+            settingsApplied(JSON.stringify(committedOverrides));
+
+            validationErrors = ({});
+            validationMessage = "";
+
             formPopup.close();
+
+            return true;
         } catch (e) {
             validationMessage = String(e);
             Julia.log_message("@error", "Invalid J-Space parameter: " + e);
@@ -191,11 +456,17 @@ Item {
         height: Math.min(900, Overlay.overlay ? Overlay.overlay.height * 0.92 : 820)
         padding: 0
 
+        onClosed: {
+            root.discardUnappliedChanges();
+        }
+
         background: Rectangle {
             color: "#1e2229"
             radius: 10
             border.color: "#444c58"
             border.width: 1
+            // border.color: root.hasFieldError("Parameters", "Dynamic", "rate_birth_tumor") ? "#bd5555" : "#555555"
+
         }
 
         ColumnLayout {
@@ -220,6 +491,26 @@ Item {
                 text: root.loadError
                 color: "#ff9b85"
                 wrapMode: Text.WordWrap
+            }
+            // error message
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: validationMessageLabel.implicitHeight + 16
+                visible: root.validationMessage !== ""
+                color: "#492b2b"
+                radius: 5
+                border.color: "#bd5555"
+
+                Label {
+                    id: validationMessageLabel
+                    anchors.fill: parent
+                    anchors.margins: 8
+
+                    text: root.validationMessage
+                    color: "#ffb8b8"
+                    wrapMode: Text.WordWrap
+                    verticalAlignment: Text.AlignVCenter
+                }
             }
 
             ScrollView {
@@ -259,6 +550,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Maximum simulation time"
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.Max_time"
                                 Common.FormTextField {
                                     id: maxTime
                                     Layout.fillWidth: true
@@ -268,6 +562,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Birth rate"
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.rate_birth"
                                 Common.FormTextField {
                                     id: birthRate
                                     Layout.fillWidth: true
@@ -276,7 +573,24 @@ Item {
                                 }
                             }
                             Common.FormField {
+                                labelText: "Tumor birth rate"
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.rate_birth_tumor"
+
+                                Common.FormTextField {
+                                    id: tumorBirthRate
+                                    Layout.fillWidth: true
+                                    text: String(root.value("Parameters", "Dynamic", "rate_birth_tumor", 0.4))
+                                    onEditingFinished: root.numericValue("Parameters", "Dynamic", "rate_birth_tumor", tumorBirthRate, false)
+                                }
+                            }
+                            Common.FormField {
                                 labelText: "Death rate"
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.rate_death"
+
                                 Common.FormTextField {
                                     id: deathRate
                                     Layout.fillWidth: true
@@ -286,6 +600,10 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Migration rate"
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.rate_migration"
+
                                 Common.FormTextField {
                                     id: migrationRate
                                     Layout.fillWidth: true
@@ -295,6 +613,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Subpopulation interval"
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.subpopulation_dt"
                                 Common.FormTextField {
                                     id: subpopulationDt
                                     Layout.fillWidth: true
@@ -304,6 +625,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Driver mutation rate"
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.drive_mut_rate"
                                 Common.FormTextField {
                                     id: driverRate
                                     Layout.fillWidth: true
@@ -313,6 +637,10 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Mean driver advantage"
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.average_driver_mut_rate"
+
                                 Common.FormTextField {
                                     id: driverMean
                                     Layout.fillWidth: true
@@ -322,6 +650,10 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Driver advantage standard deviation"
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.average_driver_mut_rate"
+
                                 Common.FormTextField {
                                     id: driverSd
                                     Layout.fillWidth: true
@@ -332,6 +664,9 @@ Item {
                             Common.FormField {
                                 labelText: "Bottleneck times"
                                 helperText: "Comma-separated simulation times."
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.t_bottleneck"
                                 Common.FormTextField {
                                     id: bottleneckTimes
                                     Layout.fillWidth: true
@@ -343,6 +678,9 @@ Item {
                             Common.FormField {
                                 labelText: "Bottleneck ratios"
                                 helperText: "One ratio for each bottleneck time."
+
+                                validationContext: root
+                                validationId: "Parameters.Dynamic.ratio_bottleneck"
                                 Common.FormTextField {
                                     id: bottleneckRatios
                                     Layout.fillWidth: true
@@ -354,6 +692,9 @@ Item {
                             Common.FormField {
                                 labelText: "Initial tumor nodes"
                                 helperText: "1-based node indices in the input graph."
+
+                                validationContext: root
+                                validationId: "Config.Config.Initial_tumor_nodes"
                                 Common.FormTextField {
                                     id: initialTumorNodes
                                     Layout.fillWidth: true
@@ -397,6 +738,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Number of sampled cells"
+
+                                validationContext: root
+                                validationId: "Parameters.Sampling.num_cell"
                                 Common.FormTextField {
                                     id: sampleCount
                                     Layout.fillWidth: true
@@ -406,6 +750,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Sampling center"
+
+                                validationContext: root
+                                validationId: "Parameters.Sampling.pos_center"
                                 Common.FormTextField {
                                     id: sampleCenter
                                     Layout.fillWidth: true
@@ -415,6 +762,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Sampling radius"
+
+                                validationContext: root
+                                validationId: "Parameters.Sampling.radius_sampling"
                                 Common.FormTextField {
                                     id: sampleRadius
                                     Layout.fillWidth: true
@@ -448,6 +798,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Genome length"
+
+                                validationContext: root
+                                validationId: "Parameters.Sampling.length_genome"
                                 Common.FormTextField {
                                     id: genomeLength
                                     Layout.fillWidth: true
@@ -457,6 +810,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Neutral mutation rate"
+
+                                validationContext: root
+                                validationId: "Parameters.Sampling.neut_mut_rate"
                                 Common.FormTextField {
                                     id: neutralRate
                                     Layout.fillWidth: true
@@ -475,6 +831,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Indel rate"
+
+                                validationContext: root
+                                validationId: "Parameters.Sampling.indel_rate"
                                 Common.FormTextField {
                                     id: indelRate
                                     Layout.fillWidth: true
@@ -484,6 +843,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Average signature mutation rate"
+
+                                validationContext: root
+                                validationId: "Parameters.Sampling.mut_rate_avg"
                                 Common.FormTextField {
                                     id: mutRateAvg
                                     Layout.fillWidth: true
@@ -511,6 +873,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Background/signature ratio"
+
+                                validationContext: root
+                                validationId: "Parameters.Sampling.ratio_background_signature"
                                 Common.FormTextField {
                                     id: backgroundRatio
                                     Layout.fillWidth: true
@@ -542,6 +907,9 @@ Item {
 
                             Common.FormField {
                                 labelText: "Coverage"
+
+                                validationContext: root
+                                validationId: "Parameters.BulkExperiment.coverage"
                                 Common.FormTextField {
                                     id: coverage
                                     Layout.fillWidth: true
@@ -551,6 +919,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "False-positive rate"
+
+                                validationContext: root
+                                validationId: "Parameters.BulkExperiment.FP"
                                 Common.FormTextField {
                                     id: fp
                                     Layout.fillWidth: true
@@ -560,6 +931,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "False-negative rate"
+
+                                validationContext: root
+                                validationId: "Parameters.BulkExperiment.FN"
                                 Common.FormTextField {
                                     id: fn
                                     Layout.fillWidth: true
@@ -592,6 +966,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Read length"
+
+                                validationContext: root
+                                validationId: "Parameters.ART.len_read"
                                 Common.FormTextField {
                                     id: readLength
                                     Layout.fillWidth: true
@@ -601,6 +978,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Reads per sequence"
+
+                                validationContext: root
+                                validationId: "Parameters.ART.tot_num_reads"
                                 Common.FormTextField {
                                     id: totalReads
                                     Layout.fillWidth: true
@@ -610,6 +990,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Paired-end (0/1)"
+
+                                validationContext: root
+                                validationId: "Parameters.ART.paired_end"
                                 Common.FormTextField {
                                     id: pairedEnd
                                     Layout.fillWidth: true
@@ -619,6 +1002,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Mate-pair (0/1)"
+
+                                validationContext: root
+                                validationId: "Parameters.ART.mate_pair"
                                 Common.FormTextField {
                                     id: matePair
                                     Layout.fillWidth: true
@@ -628,6 +1014,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Mean fragment size"
+
+                                validationContext: root
+                                validationId: "Parameters.ART.mean_fragsize"
                                 Common.FormTextField {
                                     id: meanFragment
                                     Layout.fillWidth: true
@@ -637,6 +1026,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Fragment-size standard deviation"
+
+                                validationContext: root
+                                validationId: "Parameters.ART.std_fragsize"
                                 Common.FormTextField {
                                     id: sdFragment
                                     Layout.fillWidth: true
@@ -660,6 +1052,9 @@ Item {
 
                             Common.FormField {
                                 labelText: "Random seed"
+
+                                validationContext: root
+                                validationId: "Config.Config.seed"
                                 Common.FormTextField {
                                     id: seed
                                     Layout.fillWidth: true
@@ -669,6 +1064,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Generate reference (0/1)"
+
+                                validationContext: root
+                                validationId: "Config.Config.generate_reference"
                                 Common.FormTextField {
                                     id: generateReference
                                     Layout.fillWidth: true
@@ -678,6 +1076,9 @@ Item {
                             }
                             Common.FormField {
                                 labelText: "Driver tree configured (0/1)"
+
+                                validationContext: root
+                                validationId: "Config.Config.Tree_Driver_Configure"
                                 Common.FormTextField {
                                     id: driverTreeConfig
                                     Layout.fillWidth: true
@@ -688,6 +1089,9 @@ Item {
                             Common.FormField {
                                 labelText: "Plot / sampling times"
                                 helperText: "Comma-separated time points."
+
+                                validationContext: root
+                                validationId: "Config.FileOutputPlot.Time_of_sampling"
                                 Common.FormTextField {
                                     id: samplingTimes
                                     Layout.fillWidth: true
@@ -769,14 +1173,6 @@ Item {
                 }
             }
 
-            Label {
-                Layout.fillWidth: true
-                visible: root.validationMessage !== ""
-                text: root.validationMessage
-                color: root.validationMessage.indexOf("Invalid") >= 0 || root.validationMessage.indexOf("valid") >= 0 ? "#ff9b85" : "#9fd4ae"
-                wrapMode: Text.WordWrap
-                font.pixelSize: 11
-            }
 
             Rectangle {
                 Layout.fillWidth: true
@@ -789,7 +1185,7 @@ Item {
                 spacing: 8
                 Item { Layout.fillWidth: true }
                 Common.Button {
-                    text: "Close"
+                    text: "Cancel"
                     buttonWidth: 92
                     buttonHeight: 34
                     isDarkTheme: true
@@ -801,7 +1197,8 @@ Item {
                     buttonHeight: 34
                     isDarkTheme: true
                     isHighlighted: true
-                    enabled: root.loaded
+                    opacity: enabled ? 1.0 : 0.45
+                    enabled: root.loaded && !root.hasValidationErrors
                     onClicked: root.applyAndClose()
                 }
             }

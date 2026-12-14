@@ -30,6 +30,7 @@ ApplicationWindow {
     property bool adjExists: false
 
     property string pendingPipelineMode: ""
+    property string pendingPipelineOutputPath: ""
     property bool simulationResultsAvailable: false
     property string lastSimulationOutputDir: ""
     property string lastSimulationNodeMetadataPath: ""
@@ -42,15 +43,6 @@ ApplicationWindow {
     property string expandImageTitleBase: "Preview"
 
     // ================= HELPER =================
-
-    //function setSource(imageItem, path) {
-    //    if (!path || path === "")
-    //        return;
-
-    //    var resolved = Julia.resolve_image_for_qml(path);
-
-    //    imageItem.source = "file://" + resolved + "?t=" + Date.now();
-    //}
 
     function setSource(imageItem, path) {
         if (!path || path === "")
@@ -123,50 +115,7 @@ ApplicationWindow {
         return s;
     }
 
-    // function fileUrl(path) {
-    //     if (!path || path === "")
-    //         return "";
-
-    //     var s = path.toString();
-
-    //     // Remove query string
-    //     var queryIndex = s.indexOf("?");
-    //     if (queryIndex >= 0)
-    //         s = s.substring(0, queryIndex);
-
-    //     // normalize if already an URL file
-    //     if (s.startsWith("file:///")) {
-    //         s = s.substring(8);
-    //     } else if (s.startsWith("file://")) {
-    //         s = s.substring(7);
-    //     }
-
-    //     // Decode URL characters
-    //     try {
-    //         s = decodeURIComponent(s);
-    //     } catch (e) {
-    //         console.warn("Could not decode path:", s);
-    //     }
-
-    //     // Windows: C:\Users\... -> C:/Users/...
-    //     s = s.replace(/\\/g, "/");
-
-    //     // Windows absolute path
-    //     if (/^[A-Za-z]:\//.test(s)) {
-    //         return "file:///" + s;
-    //     }
-
-    //     // Unix absolute path
-    //     if (s.startsWith("/")) {
-    //         return "file://" + s;
-    //     }
-
-    //     // Relative path
-    //     return Qt.resolvedUrl(s).toString();
-    // }
-
     // fileUrl semplified
-
     function fileUrl(path) {
         if (!path || path === "")
             return "";
@@ -219,21 +168,41 @@ ApplicationWindow {
     }
 
     function refreshSimulationResultsButton() {
+
+        if (!currentImage || currentImage === "") {
+            simulationResultsAvailable = false;
+            lastSimulationOutputDir = "";
+            lastSimulationNodeMetadataPath = "";
+            lastSimulationInputImagePath = "";
+            return;
+        }
+
+        var base = currentImage.replace(/\.[^/.]+$/, "");
+        var outputPath = base + "_seg.png";
+
         try {
-            var info = JSON.parse(Julia.get_last_simulation_result_info_json());
+            var info = JSON.parse(Julia.get_last_simulation_result_info_json(outputPath));
             simulationResultsAvailable = Boolean(info.available);
             lastSimulationOutputDir = String(info.output_dir || "");
             lastSimulationNodeMetadataPath = String(info.node_metadata_path || "");
             lastSimulationInputImagePath = String(info.input_image_path || "");
         } catch (e) {
             simulationResultsAvailable = false;
+            lastSimulationOutputDir = "";
+            lastSimulationNodeMetadataPath = "";
+            lastSimulationInputImagePath = "";
+
             Julia.log_message("@warning", "Unable to restore the last simulation result: " + e);
         }
     }
 
     function openLastSimulationResults() {
+
+        refreshSimulationResultsButton();
+
         if (!simulationResultsAvailable)
             return;
+
         simulationResultsDialog.openFor(
             lastSimulationOutputDir,
             lastSimulationNodeMetadataPath,
@@ -242,10 +211,18 @@ ApplicationWindow {
     }
 
     function runPipeline(mode) {
+
+        if (mode === "both" && !validateSegmentationInputs())
+            return;
+
+        if (mode === "simulate" && !validateSimulationInputs())
+            return;
+
         var base = currentImage.replace(/\.[^/.]+$/, "");
         var outputPath = base + "_seg.png";
 
         pendingPipelineMode = mode;
+        pendingPipelineOutputPath = outputPath;
         segmentButton.enabled = false;
         simulateButton.enabled = false;
         bothButton.enabled = false;
@@ -605,6 +582,10 @@ ApplicationWindow {
                         isHighlighted: workflowStep === 3
                         enabled: currentImage !== "" && segmentationMethod !== ""
                         onClicked: {
+
+                            if (!root.validateSegmentationInputs())
+                                return;
+
                             if (!currentImage || !segmentationMethod)
                                 return;
 
@@ -649,8 +630,12 @@ ApplicationWindow {
                         text: "▶▶ Segment and Simulate"
                         buttonWidth: parent.width
                         buttonHeight: 36
-                        enabled: currentImage !== "" && (segmentationMethod === "cellpose_jl") // segmentationMethod === "cellpose" || 
-                        onClicked: root.runPipeline("both")
+                        enabled: currentImage !== "" && (segmentationMethod === "cellpose_jl")
+                        onClicked: {
+                            if (!root.validateSegmentationInputs())
+                                return;
+                            root.runPipeline("both")
+                        }
                     }
 
                     Common.Button {
@@ -903,14 +888,6 @@ ApplicationWindow {
 
             Julia.log_message("@info", "Base path for outputs: " + basePath);
 
-            //var ts = "?t=" + Date.now();
-
-            //panelSegmented.imageItem.source = "file://" + segPath + ts;
-            //panelVertices.imageItem.source = "file://" + basePath + "_graph_vertex.png" + ts;
-            //panelGraph.imageItem.source = "file://" + basePath + "_graph_edges.png" + ts;
-            //panelOverlay.imageItem.source = "file://" + basePath + "_graph_edges_orig.png" + ts;
-            //panelVoronoi.imageItem.source = "file://" + basePath + "_voronoi_orig.png" + ts;
-
             setSource(panelSegmented.imageItem, segPath);
 
             setSource(panelVertices.imageItem, basePath + "_graph_vertex.png");
@@ -994,7 +971,7 @@ ApplicationWindow {
         id: workspaceDialog
         title: "Select Workspace Directory"
         onAccepted: {
-            workspaceDir = localPathFromUrl(selectedFolder); // selectedFolder.toString().slice(7);
+            workspaceDir = localPathFromUrl(selectedFolder);
             propmap.workspace_dir = workspaceDir;
             downloadDialog.workspaceDir = workspaceDir;
             settingsDialog.workspaceDir = workspaceDir;
@@ -1074,6 +1051,22 @@ ApplicationWindow {
                         }
                     }
                 }
+            }
+        }
+    }
+    // missing input dialog
+    MessageDialog {
+        id: inputValidationDialog
+
+        title: "Missing or invalid input"
+        buttons: MessageDialog.Ok
+
+        property bool openSegmentationSettings: false
+
+        onAccepted: {
+            if (openSegmentationSettings) {
+                openSegmentationSettings = false;
+                segmentationDialog.open();
             }
         }
     }
@@ -1188,21 +1181,6 @@ ApplicationWindow {
                 var resolved = Julia.get_image_for_expanded_view(expandImagePath);
                 console.log("🔍 Julia returned:", resolved);
 
-                // var finalSource = resolved;
-                // if (!resolved.startsWith("file://")) {
-                //     finalSource = Qt.resolvedUrl(resolved).toString();
-                //     console.log("🔍 Converted to Qt URL:", finalSource);
-                // }
-
-                // finalSource = finalSource + "?t=" + Date.now();
-                // console.log("🔍 Setting source:", finalSource);
-
-                // expandedImage.source = "";  // Reset to trigger reload
-                // expandedImage.source = finalSource;
-
-                // expandImageTitle.text = expandImageTitleBase + " — " + expandImagePath.split('/').pop();
-
-                // we now use fileUrl
                 var finalSource = fileUrl(resolved);
 
                 console.log("🔍 Setting source:", finalSource);
@@ -1218,7 +1196,7 @@ ApplicationWindow {
         }
 
         onClosed: {
-            expandedImage.source = "";  // Libera memoria
+            expandedImage.source = "";  // free memory
             console.log("🔍 Dialog closed, image source cleared");
         }
     }
@@ -1227,7 +1205,7 @@ ApplicationWindow {
         id: openProjectDialog
         title: "Open Project Folder"
         onAccepted: {
-            openProject(localPathFromUrl(selectedFolder)); // selectedFolder.toString().slice(7)
+            openProject(localPathFromUrl(selectedFolder));
         }
     }
 
@@ -1236,7 +1214,7 @@ ApplicationWindow {
         title: "Select Image File"
         nameFilters: ["Image files (*.png *.jpg *.jpeg *.tiff *.tif)"]
         onAccepted: {
-            addImageToProject(localPathFromUrl(selectedFile)); // selectedFile.toString().slice(7)
+            addImageToProject(localPathFromUrl(selectedFile));
         }
     }
 
@@ -1262,8 +1240,6 @@ ApplicationWindow {
             updateWorkflowStep();
         }
     }
-
-    //property string jspaceSettingsJson: ""
 
     Dialogs.JSpaceParameters {
         id: jspaceParametersDialog
@@ -1372,22 +1348,6 @@ ApplicationWindow {
         Julia.log_message("@info", "Image added to project: " + name);
     }
 
-    //    function loadCurrentImage() {
-    //        if (!currentImage)
-    //            return;
-    //
-    //        var resolved = Julia.resolve_image_for_qml(currentImage);
-    //        panelInput.imageItem.source = "file://" + resolved + "?t=" + Date.now();
-    //
-    //        panelSegmented.imageItem.source = "";
-    //        panelVertices.imageItem.source = "";
-    //        panelGraph.imageItem.source = "";
-    //        panelOverlay.imageItem.source = "";
-    //        panelVoronoi.imageItem.source = "";
-    //        tessellateButton.enabled = false;
-    //    }
-
-    // no more "file://" + resolved and centralized logic with setSource()
     function loadCurrentImage() {
         if (!currentImage)
             return;
@@ -1403,27 +1363,12 @@ ApplicationWindow {
         tessellateButton.enabled = false;
     }
 
-    // function expandImage(path, title) {
-    //     if (!path || path === "") {
-    //         Julia.log_message("@warn", "expandImage: empty path");
-    //         return;
-    //     }
-
-    //     expandImagePath = path;
-    //     expandImageTitleBase = title || "Preview";
-
-    //     Julia.log_message("@info", "Opening expanded view: " + title + " — " + path);
-    //     expandImageDialog.open();
-    // }
-
     function expandImage(path, title) {
         if (!path || path === "") {
             Julia.log_message("@warn", "expandImage: empty path");
             return;
         }
 
-        // The expanded view must work with a filesystem path,
-        // not with file:// URL QML.
         expandImagePath = localPathFromUrl(path);
 
         expandImageTitleBase = title || "Preview";
@@ -1431,5 +1376,79 @@ ApplicationWindow {
         Julia.log_message("@info", "Opening expanded view: " + title + " — " + expandImagePath);
 
         expandImageDialog.open();
+    }
+
+    function validateSegmentationInputs() {
+
+        if (!currentImage || currentImage === "") {
+            inputValidationDialog.text =
+                "Please select an input image before starting segmentation.";
+
+            inputValidationDialog.open();
+            return false;
+        }
+
+        if (!segmentationMethod || segmentationMethod === "") {
+            inputValidationDialog.text =
+                "Please select a segmentation method and configure its parameters.";
+
+            inputValidationDialog.open();
+            return false;
+        }
+
+        if (segmentationMethod === "cellpose_jl") {
+
+            var modelPath = String(
+                propmap["cellpose_jl_onnx_path"] || ""
+            );
+
+            var result;
+
+            try {
+                result = JSON.parse(
+                    Julia.validate_cellpose_jl_model_path(modelPath)
+                );
+            } catch (e) {
+                inputValidationDialog.text =
+                    "Unable to validate the Cellpose.jl model: " + e;
+
+                inputValidationDialog.open();
+                return false;
+            }
+
+            if (!result.valid) {
+                inputValidationDialog.text =
+                    result.message +
+                    "\n\nOpen the segmentation parameters and select the ONNX model.";
+
+                inputValidationDialog.open();
+                inputValidationDialog.openSegmentationSettings = true;
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    function validateSimulationInputs() {
+
+        if (!currentImage || currentImage === "") {
+            inputValidationDialog.text =
+                "Please select an image before starting the simulation.";
+
+            inputValidationDialog.open();
+            return false;
+        }
+
+        if (!Julia.has_jspace_adjacency(currentImage)) {
+            inputValidationDialog.text =
+                "No adjacency matrix was found for the selected image." +
+                "\n\nRun the segmentation first or select an image with an existing segmentation.";
+
+            inputValidationDialog.open();
+            return false;
+        }
+
+        return true;
     }
 }

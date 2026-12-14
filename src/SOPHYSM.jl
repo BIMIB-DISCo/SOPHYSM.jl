@@ -39,6 +39,7 @@ const LAST_PIPELINE_RESULT = Ref{Union{Nothing,PipelineResult}}(nothing)
 const LAST_PIPELINE_OUTPUT_PATH = Ref{String}("")
 const LAST_PIPELINE_METADATA_PATH = Ref{String}("")
 const LAST_PIPELINE_LOCK = ReentrantLock()
+const LAST_PIPELINE_FAILURE = Ref{Any}(nothing)
 
 
 ### Constants
@@ -76,108 +77,166 @@ const SNAPSHOT_RENDER_LOCK = ReentrantLock()
 
 const LAST_SIMULATION_VIEWER_INFO = Ref{Any}(nothing)
 
-# function _simulation_viewer_manifest_path()
-#     workspace = ""
-#     if isdefined(@__MODULE__, :propmap)
-#         pm = getfield(@__MODULE__, :propmap)
-#         workspace = strip(String(get(pm, "workspace_dir", "")))
-#     end
-#     return isempty(workspace) ? "" : joinpath(workspace, ".sophysm_last_simulation.json")
-# end
+function _simulation_viewer_manifest_path(output_path::AbstractString)
 
-function _simulation_viewer_manifest_path()
-    workspace = ""
+    output = normalize_file_path(output_path)
 
-    if isdefined(@__MODULE__, :propmap)
-        pm = getfield(@__MODULE__, :propmap)
+    base = splitext(output)[1]
 
-        workspace_value = get(pm, "workspace_dir", "")
-
-        # propmap stores Observables, not always plain Strings.
-        if workspace_value isa Observable
-            workspace_value = workspace_value[]
-        end
-
-        if workspace_value !== nothing
-            workspace = strip(string(workspace_value))
-        end
+    # Remove the segmentation suffix.
+    if endswith(base, "_seg")
+        base = base[1:end-4]
     end
 
-    return isempty(workspace) ? "" :
-        joinpath(abspath(workspace), ".sophysm_last_simulation.json")
+    manifest_dir = joinpath(dirname(base), ".sophysm")
+
+    return joinpath(
+        manifest_dir,
+        basename(base) * "_last_simulation.json"
+    )
 end
 
-function _remember_simulation_viewer_info!(result, output_path::AbstractString, input_image_path::AbstractString)
-    # Store only successful J-Space runs; a failed run must not replace the
-    # most recent successful result that the user can still reopen.
-    hasproperty(result, :jspace_ok) && result.jspace_ok || return nothing
 
-    output_dir = hasproperty(result, :jspace_dir) ? String(something(result.jspace_dir, "")) : ""
+function _remember_simulation_viewer_info!(
+    result,
+    output_path::AbstractString,
+    input_image_path::AbstractString
+)
+
+    # Store only successful J-Space runs.
+    hasproperty(result, :jspace_ok) &&
+        result.jspace_ok === true || return nothing
+
+    # Retrieve J-Space output directory.
+    output_dir = hasproperty(result, :jspace_dir) ?
+        something(result.jspace_dir, "") : ""
+
     isempty(output_dir) && return nothing
 
-    # CellposeJLSegmentation writes <graph_base>_node_metadata.csv, where
-    # graph_base is the segmentation output name with the trailing '_seg'
-    # removed. This follows the node-metadata naming used by the workflow.
-    segmentation_base = splitext(String(output_path))[1]
-    endswith(segmentation_base, "_seg") && (segmentation_base = segmentation_base[1:end-4])
+    # Normalize segmentation output path.
+    segmentation_output = normpath(abspath(String(output_path)))
+
+    # Remove extension and trailing "_seg".
+    segmentation_base = splitext(segmentation_output)[1]
+
+    if endswith(segmentation_base, "_seg")
+        segmentation_base = segmentation_base[1:end-4]
+    end
+
+    # CellposeJLSegmentation metadata file.
     metadata_path = segmentation_base * "_node_metadata.csv"
 
+    # Build result information for this specific image.
     info = Dict{String,Any}(
         "available" => true,
-        "output_dir" => abspath(output_dir),
-        "node_metadata_path" => abspath(metadata_path),
-        "input_image_path" => abspath(String(input_image_path)),
+        "output_dir" => normpath(abspath(String(output_dir))),
+        "node_metadata_path" => normpath(abspath(metadata_path)),
+        "input_image_path" => normpath(abspath(String(input_image_path))),
+        "segmentation_output_path" => segmentation_output
     )
+
+    # Update in-memory reference.
     LAST_SIMULATION_VIEWER_INFO[] = info
 
-    # Persist the pointer in the active SOPHYSM workspace so the reopen button
-    # can be restored when the GUI is started again.
-    manifest = _simulation_viewer_manifest_path()
-    if !isempty(manifest)
-        try
-            mkpath(dirname(manifest))
-            open(manifest, "w") do io
-                JSON.print(io, info)
-            end
-        catch err
-            @warn "Could not persist the last simulation result pointer" exception=(err, catch_backtrace())
+    # Persist the result in the image-specific manifest.
+    manifest = _simulation_viewer_manifest_path(segmentation_output)
+
+    try
+        mkpath(dirname(manifest))
+
+        open(manifest, "w") do io
+            JSON.print(io, info)
         end
+
+        @info "[SIMULATION VIEWER] Simulation result registered" manifest=manifest
+
+    catch err
+        @warn "[SIMULATION VIEWER] Could not persist simulation result" exception=(
+            err, catch_backtrace()
+        )
     end
+
     return nothing
 end
 
-function get_last_simulation_result_info_json()
-    info = LAST_SIMULATION_VIEWER_INFO[]
-    if info === nothing
-        manifest = _simulation_viewer_manifest_path()
-        if !isempty(manifest) && isfile(manifest)
-            try
-                info = JSON.parsefile(manifest)
-                LAST_SIMULATION_VIEWER_INFO[] = info
-            catch err
-                @warn "Could not read the last simulation result pointer" exception=(err, catch_backtrace())
-            end
-        end
+function _invalidate_simulation_viewer_info!(output_path::AbstractString)
+
+    manifest = _simulation_viewer_manifest_path(output_path)
+
+    if !isempty(manifest) && isfile(manifest)
+        rm(manifest; force = true)
+        @info "[SIMULATION VIEWER] Previous result invalidated: $manifest"
     end
 
-    if info === nothing
+    # Clear the in-memory reference
+    LAST_SIMULATION_VIEWER_INFO[] = nothing
+
+    return nothing
+end
+
+function get_last_simulation_result_info_json(output_path::AbstractString)
+
+    # Resolve the manifest associated with the selected image.
+    manifest = _simulation_viewer_manifest_path(output_path)
+
+    # No simulation manifest for this image.
+    if isempty(manifest) || !isfile(manifest)
+        LAST_SIMULATION_VIEWER_INFO[] = nothing
         return JSON.json(Dict("available" => false))
     end
 
-    output_dir = String(get(info, "output_dir", ""))
-    metadata_path = String(get(info, "node_metadata_path", ""))
-    input_image = String(get(info, "input_image_path", ""))
-    # Keep the button enabled when at least one supported result source remains.
-    has_spatial = isfile(joinpath(output_dir, "spatial_snapshots.csv")) && isfile(metadata_path)
-    has_population = isfile(joinpath(output_dir, "subpop_counts.csv"))
-    available = isdir(output_dir) && (has_spatial || has_population)
+    try
+        # Always read the manifest associated with this image.
+        # Do not use the global last-result pointer as the source of truth.
+        info = JSON.parsefile(manifest)
 
-    return JSON.json(Dict(
-        "available" => available,
-        "output_dir" => output_dir,
-        "node_metadata_path" => metadata_path,
-        "input_image_path" => input_image,
-    ))
+        output_dir = String(get(info, "output_dir", ""))
+        metadata_path = String(get(info, "node_metadata_path", ""))
+        input_image = String(get(info, "input_image_path", ""))
+
+        isempty(output_dir) && return JSON.json(
+            Dict("available" => false)
+        )
+
+        # Check which result types are actually available.
+        has_spatial =
+            isfile(joinpath(output_dir, "spatial_snapshots.csv")) &&
+            isfile(metadata_path)
+
+        has_population =
+            isfile(joinpath(output_dir, "subpop_counts.csv"))
+
+        available =
+            isdir(output_dir) &&
+            (has_spatial || has_population)
+
+        if !available
+            LAST_SIMULATION_VIEWER_INFO[] = nothing
+            return JSON.json(Dict("available" => false))
+        end
+
+        # Update the in-memory cache only after reading the
+        # manifest belonging to the requested image.
+        LAST_SIMULATION_VIEWER_INFO[] = info
+
+        return JSON.json(Dict(
+            "available" => true,
+            "output_dir" => output_dir,
+            "node_metadata_path" => metadata_path,
+            "input_image_path" => input_image,
+            "has_spatial" => has_spatial,
+            "has_population" => has_population
+        ))
+
+    catch err
+        LAST_SIMULATION_VIEWER_INFO[] = nothing
+
+        @warn "[SIMULATION VIEWER] Could not read simulation result manifest" exception=(
+            err, catch_backtrace()
+        )
+
+        return JSON.json(Dict("available" => false))
+    end
 end
 
 function get_last_pipeline_result_json()
@@ -242,6 +301,42 @@ function _node_metadata_path(output_path::AbstractString)
     base = splitext(abspath(output_path))[1]
     endswith(base, "_seg") && (base = base[1:end-4])
     return base * "_node_metadata.csv"
+end
+
+
+# validate the path for the onnx model for cellpose.jl
+function validate_cellpose_jl_model_path(model_path)
+
+    path = strip(String(model_path))
+
+    if isempty(path)
+        return JSON.json(Dict(
+            "valid" => false,
+            "message" => "No Cellpose.jl ONNX model has been selected."
+        ))
+    end
+
+    path = normalize_file_path(path)
+
+    if !isfile(path)
+        return JSON.json(Dict(
+            "valid" => false,
+            "message" => "The selected ONNX model does not exist:\n$path"
+        ))
+    end
+
+    if lowercase(splitext(path)[2]) != ".onnx"
+        return JSON.json(Dict(
+            "valid" => false,
+            "message" => "The selected model must be an ONNX (.onnx) file."
+        ))
+    end
+
+    return JSON.json(Dict(
+        "valid" => true,
+        "message" => "",
+        "path" => path
+    ))
 end
 
 """
@@ -389,7 +484,6 @@ function start_async_job(method, model, img, output)
         cache_models = Bool(get(propmap, "cellpose_cache_models", true))
         max_cached = Int(round(get(propmap, "cellpose_max_cached", 2.0)))
 
-        # Recupera e normalizza
         pretrained = strip(String(get(propmap, "cellpose_pretrained", "")))
         if pretrained != ""
             pretrained = normalize_file_path(pretrained)
@@ -455,8 +549,8 @@ function start_async_job(method, model, img, output)
     return 0
 end
 
-# I campi di JSpaceConfig / JSpaceParams si leggono da propmap["js_<NomeCampo>"].
-# Assente o vuoto = nothing = vale il TOML.
+# JSpaceConfig / JSpaceParams fields are read from propmap["js_<NomeCampo>"].
+# empty = nothing = use TOML.
 function _fill_from_propmap!(obj, prefix::String)
     T = typeof(obj)
     for f in fieldnames(T)
@@ -506,44 +600,6 @@ function config_from_propmap(mode::String, img::String, output::String, settings
     return cfg
 end
 
-# --- job: stessa struttura di start_async_job (ramo "spawn") -----------------
-# function start_pipeline_job(mode, img, output)
-#     if IS_BUSY[] || Threads.atomic_xchg!(IS_BUSY, true)
-#         s_log_message("@warn", "[UI] Job Refused, system is already busy.")
-#         return -1
-#     end
-#     mode_s, img_s, out_s = String(mode), normalize_file_path(img), normalize_file_path(output)
-
-#     JOB_METHOD[] = "pipeline_" * mode_s
-#     JOB_KIND[]   = "spawn"
-#     JOB_TASK[]   = nothing
-#     JOB_START_NS[] = time_ns()
-#     lock(JOB_LOCK) do
-#         JOB_RESULT[] = ""
-#     end
-#     _log_state_change("started")
-
-#     JOB_TASK[] = Threads.@spawn begin
-#         try
-#             res = run_pipeline(config_from_propmap(mode_s, img_s, out_s))
-#             lock(JOB_LOCK) do
-#                 JOB_RESULT[] = res.jspace_ok === false ? "ERROR_JSPACE" : out_s
-#             end
-#         catch err
-#             s_log_message("@error", "[PIPELINE ERROR] $err")
-#             lock(JOB_LOCK) do
-#                 JOB_RESULT[] = "ERROR"
-#             end
-#         finally
-#             IS_BUSY[] = false
-#             JOB_START_NS[] = 0
-#             JOB_METHOD[] = ""
-#             JOB_KIND[] = ""
-#         end
-#     end
-#     return 0
-# end
-
 function start_pipeline_job(mode, img, output, settings_json = "")
     if IS_BUSY[] || Threads.atomic_xchg!(IS_BUSY, true)
         s_log_message("@warn", "[UI] Job Refused, system is already busy.")
@@ -574,8 +630,13 @@ function start_pipeline_job(mode, img, output, settings_json = "")
     end
     lock(LAST_PIPELINE_LOCK) do
         LAST_PIPELINE_RESULT[] = nothing
+        LAST_PIPELINE_FAILURE[] = nothing
         LAST_PIPELINE_OUTPUT_PATH[] = out_s
         LAST_PIPELINE_METADATA_PATH[] = _node_metadata_path(out_s)
+    end
+
+    if mode_s in ("segment", "both")
+        _invalidate_simulation_viewer_info!(out_s)
     end
 
     JOB_TASK[] = Threads.@spawn begin
@@ -602,7 +663,19 @@ function start_pipeline_job(mode, img, output, settings_json = "")
                 JOB_RESULT[] = res.jspace_ok === false ? "ERROR_JSPACE" : out_s
             end
         catch err
-            s_log_message("@error", "[PIPELINE ERROR] " * sprint(showerror, err, catch_backtrace()))
+
+            detail = sprint(showerror, err, catch_backtrace())
+
+            stage = err isa PipelineStageError ? err.stage : "pipeline"
+
+            lock(LAST_PIPELINE_LOCK) do
+                LAST_PIPELINE_FAILURE[] = (
+                    stage = stage,
+                    error = detail
+                )
+            end
+
+            s_log_message("@error", "[PIPELINE ERROR][$stage] $detail " * sprint(showerror, err, catch_backtrace()))
             lock(JOB_LOCK) do
                 JOB_RESULT[] = "ERROR"
             end
@@ -626,7 +699,7 @@ end
     - If timeout occurs, sets JOB_RESULT="ERROR_TIMEOUT" (only once) but does NOT kill the job.
 """
 function check_job_status()
-    # 0) se siamo busy, logga stato running (solo se cambia) + debug rate-limited
+    # 0) if busy, log running status (only if it changes) + debug rate-limited
     if IS_BUSY[]
         _log_state_change("running")
 
@@ -990,6 +1063,8 @@ function start_GUI()
         qmlfunction("get_image_for_expanded_view", get_image_for_expanded_view)
         qmlfunction("check_existing_outputs", check_existing_outputs)
         qmlfunction("has_jspace_adjacency", has_jspace_adjacency)
+
+        qmlfunction("validate_cellpose_jl_model_path", validate_cellpose_jl_model_path)
 
         qmlfunction("start_pipeline_job", start_pipeline_job)
 

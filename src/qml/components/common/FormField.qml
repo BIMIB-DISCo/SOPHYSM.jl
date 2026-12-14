@@ -11,6 +11,15 @@ ColumnLayout {
     property bool requiredField: false
     default property alias editorData: editorRow.data
 
+    property var validationContext: null
+    property string validationId: ""
+
+    readonly property bool hasValidationError:
+        validationContext !== null &&
+        validationId !== "" &&
+        validationContext.validationErrors &&
+        validationContext.validationErrors[validationId] !== undefined
+
     Layout.fillWidth: true
     Layout.minimumWidth: 0
     spacing: 5
@@ -26,9 +35,13 @@ ColumnLayout {
 
     RowLayout {
         id: editorRow
+        
+        property bool hasValidationError: root.hasValidationError
+
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         spacing: 6
+        
     }
 
     Label {

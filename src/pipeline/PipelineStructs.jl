@@ -109,6 +109,7 @@ Base.@kwdef mutable struct JSpaceParams
     Model::Union{String,Nothing} = nothing
     Max_time::Union{Float64,Nothing} = nothing
     rate_birth::Union{Float64,Nothing} = nothing
+    rate_birth_tumor::Union{Float64,Nothing} = nothing
     rate_death::Union{Float64,Nothing} = nothing
     rate_migration::Union{Float64,Nothing} = nothing
     drive_mut_rate::Union{Float64,Nothing} = nothing
